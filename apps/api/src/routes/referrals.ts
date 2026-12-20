@@ -43,11 +43,12 @@ referralsRouter.post("/milestones/:count/claim", requireAuth, async (req, res, n
     const milestone = REFERRAL_MILESTONES.find((m) => m.count === count);
     if (!milestone) return res.status(400).json({ error: "Invalid milestone" });
 
-    const { data: refs } = await supabaseAdmin
+    const { data: refs, error: refsErr } = await supabaseAdmin
       .from("referrals")
       .select("id")
       .eq("referrer_id", userId)
       .eq("status", "active");
+    if (refsErr) throw refsErr;
     if ((refs?.length ?? 0) < count) {
       return res.status(400).json({ error: `Need ${count} active referrals to claim this milestone.` });
     }
@@ -62,18 +63,12 @@ referralsRouter.post("/milestones/:count/claim", requireAuth, async (req, res, n
       throw claimErr;
     }
 
-    let newNova: number;
     const { data: novaData, error: rpcErr } = await supabaseAdmin.rpc("increment_user_nova", {
       p_user_id: userId,
       p_amount: milestone.reward,
     });
-    if (rpcErr) {
-      const { data: user } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
-      newNova = Number(user?.nova ?? 0) + milestone.reward;
-      await supabaseAdmin.from("users").update({ nova: newNova }).eq("id", userId);
-    } else {
-      newNova = Number(novaData);
-    }
+    if (rpcErr) throw rpcErr;
+    const newNova = Number(novaData);
 
     await recordLedger({
       userId,
@@ -94,10 +89,11 @@ referralsRouter.post("/milestones/:count/claim", requireAuth, async (req, res, n
 referralsRouter.get("/milestones", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
-    const { data } = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from("milestone_claims")
       .select("milestone")
       .eq("user_id", userId);
+    if (error) throw error;
     res.json({ claimed: (data ?? []).map((r: any) => Number(r.milestone)) });
   } catch (err) {
     next(err);

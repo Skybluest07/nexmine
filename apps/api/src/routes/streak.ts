@@ -21,11 +21,12 @@ streakRouter.get("/", requireAuth, async (req: any, res: any, next: any) => {
     const monthKey = currentMonthKey();
     const today = todayDay();
 
-    const { data: claims } = await supabaseAdmin
+    const { data: claims, error: claimsErr } = await supabaseAdmin
       .from("streak_claims")
       .select("day")
       .eq("user_id", userId)
       .eq("month", monthKey);
+    if (claimsErr) throw claimsErr;
 
     const claimedSet = new Set((claims ?? []).map((c: any) => Number(c.day)));
 
@@ -72,11 +73,12 @@ streakRouter.post("/:day/claim", requireAuth, async (req: any, res: any, next: a
       throw insErr;
     }
 
-    const { data: user } = await supabaseAdmin
+    const { data: user, error: userErr } = await supabaseAdmin
       .from("users")
       .select("nova, ton_balance")
       .eq("id", userId)
       .single();
+    if (userErr) throw userErr;
 
     const newNova = Number(user?.nova ?? 0) + schedule.nova;
     const newTon = +(Number(user?.ton_balance ?? 0) + schedule.ton).toFixed(9);
@@ -85,7 +87,8 @@ streakRouter.post("/:day/claim", requireAuth, async (req: any, res: any, next: a
     if (schedule.ton > 0) updates.ton_balance = newTon;
 
     if (Object.keys(updates).length > 0) {
-      await supabaseAdmin.from("users").update(updates).eq("id", userId);
+      const { error: updErr } = await supabaseAdmin.from("users").update(updates).eq("id", userId);
+      if (updErr) throw updErr;
     }
 
     if (schedule.nova > 0) {

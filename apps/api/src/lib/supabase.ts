@@ -2,7 +2,7 @@ import { createClient } from "@supabase/supabase-js";
 import crypto from "node:crypto";
 import { WebSocket } from "ws";
 import { DEFAULT_CONFIG, SHOP, TASKS } from "@novamine/shared";
-import { config } from "../config.js";
+import { config, isPlaceholderSupabaseUrl } from "../config.js";
 
 if (!globalThis.WebSocket) {
   (globalThis as any).WebSocket = WebSocket;
@@ -13,7 +13,25 @@ type Row = Record<string, any>;
 export const isUsingMockDb =
   !config.supabase.url ||
   !config.supabase.serviceRoleKey ||
-  config.supabase.url.includes("placeholder.supabase.co");
+  isPlaceholderSupabaseUrl(config.supabase.url);
+
+if (config.isProd && isUsingMockDb && process.env.ALLOW_MEMORY_DB_IN_PROD !== "true") {
+  throw new Error(
+    "FATAL: Refusing to start with an in-memory database stub in production. Configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY."
+  );
+}
+
+if (isUsingMockDb && config.supabase.url && isPlaceholderSupabaseUrl(config.supabase.url)) {
+  console.warn(
+    "[supabase] SUPABASE_URL is a placeholder or invalid URL — using in-memory database stub until a real project URL is configured"
+  );
+}
+
+export function isPermissionDeniedError(err: any): boolean {
+  const code = String(err?.code ?? "");
+  const msg = String(err?.message ?? "");
+  return code === "42501" || /permission denied/i.test(msg);
+}
 
 function createMockSupabase() {
   const tables: Record<string, Row[]> = {
@@ -415,6 +433,14 @@ function createMockSupabase() {
           error: null,
         };
       }
+      if (fnName === "atomic_credit_user_ton") {
+        const user = getTable("users").find((u) => u.id === args.p_user_id);
+        const amount = Number(args.p_amount);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        if (!(amount > 0)) return { data: null, error: { message: "Credit amount must be positive" } };
+        user.ton_balance = +(Number(user.ton_balance ?? 0) + amount).toFixed(9);
+        return { data: user.ton_balance, error: null };
+      }
       if (fnName === "atomic_request_withdrawal") {
         const user = getTable("users").find((u) => u.id === args.p_user_id);
         const amount = Number(args.p_amount);
@@ -443,8 +469,62 @@ function createMockSupabase() {
   };
 }
 
+/**
+ * Single authoritative server-side privileged Supabase client (service_role only).
+ * Every API route, auth flow, referral job, bot handler, and admin mutation must
+ * import `supabaseAdmin` from this module — never expose the service-role key to
+ * frontend bundles.
+ */
 export const supabaseAdmin: any = isUsingMockDb
   ? createMockSupabase()
   : createClient(config.supabase.url, config.supabase.serviceRoleKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+        detectSessionInUrl: false,
+      },
     });
+
+export interface DbAccessCheck {
+  ok: boolean;
+  status: "ok" | "memory" | "denied" | "error";
+  checkedTables: string[];
+  failedTable?: string;
+  code?: string;
+  message?: string;
+}
+
+const CORE_PROBE_TABLES = ["users", "referrals", "mining_sessions", "ledger_transactions", "admin_users"];
+
+export async function verifyDatabaseAccess(): Promise<DbAccessCheck> {
+  if (isUsingMockDb) {
+    return { ok: true, status: "memory", checkedTables: CORE_PROBE_TABLES };
+  }
+  for (const table of CORE_PROBE_TABLES) {
+    try {
+      const { error } = await supabaseAdmin.from(table).select("id", { head: true, count: "exact" });
+      if (error) {
+        const status = isPermissionDeniedError(error) ? "denied" : "error";
+        return {
+          ok: false,
+          status,
+          checkedTables: CORE_PROBE_TABLES,
+          failedTable: table,
+          code: error.code ? String(error.code) : undefined,
+          message: String(error.message ?? "Database access failed"),
+        };
+      }
+    } catch (err: any) {
+      const status = isPermissionDeniedError(err) ? "denied" : "error";
+      return {
+        ok: false,
+        status,
+        checkedTables: CORE_PROBE_TABLES,
+        failedTable: table,
+        code: err?.code ? String(err.code) : undefined,
+        message: String(err?.message ?? "Database access exception"),
+      };
+    }
+  }
+  return { ok: true, status: "ok", checkedTables: CORE_PROBE_TABLES };
+}

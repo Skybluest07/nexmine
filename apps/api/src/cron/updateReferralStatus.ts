@@ -12,19 +12,29 @@
  *     and flips "active" rows back to "pending" so users must re-qualify.
  */
 
-import { supabaseAdmin } from "../lib/supabase.js";
+import { supabaseAdmin, isPermissionDeniedError } from "../lib/supabase.js";
+import { getPlatformConfig } from "../services/configService.js";
 
 function currentMonthKey() {
   const now = new Date();
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
 }
 
-export async function updateReferralStatus() {
+export async function updateReferralStatus(): Promise<{
+  ok: boolean;
+  month: string;
+  total: number;
+  updated: number;
+  error?: string;
+}> {
   const monthKey = currentMonthKey();
   console.log(`[cron] updateReferralStatus running for month=${monthKey}`);
 
   try {
-    // 1. Fetch all referrals
+    const cfg = await getPlatformConfig();
+    const requiredActiveDays = Math.max(1, Number(cfg.referral_active_days_required ?? 10));
+
+    // 1. Fetch all referrals via server-side privileged client
     const { data: referrals, error: refErr } = await supabaseAdmin
       .from("referrals")
       .select("id, referred_id, status, active_days_this_month, month_key");
@@ -32,51 +42,46 @@ export async function updateReferralStatus() {
     if (refErr) throw refErr;
     if (!referrals || referrals.length === 0) {
       console.log("[cron] No referrals found, skipping.");
-      return;
+      return { ok: true, month: monthKey, total: 0, updated: 0 };
     }
 
     // 2. Fetch streak_claims for all referred users this month in one query
-    const referredIds = referrals.map((r: any) => r.referred_id);
-
-    const { data: claims, error: claimErr } = await supabaseAdmin
-      .from("streak_claims")
-      .select("user_id, day")
-      .in("user_id", referredIds)
-      .eq("month", monthKey);
-
-    if (claimErr) throw claimErr;
-
-    // Build a map: user_id -> count of claimed days this month
+    const referredIds = [...new Set(referrals.map((r: any) => r.referred_id).filter(Boolean))];
     const claimCount: Record<string, number> = {};
-    for (const c of claims ?? []) {
-      claimCount[c.user_id] = (claimCount[c.user_id] ?? 0) + 1;
+
+    if (referredIds.length > 0) {
+      const { data: claims, error: claimErr } = await supabaseAdmin
+        .from("streak_claims")
+        .select("user_id, day")
+        .in("user_id", referredIds)
+        .eq("month", monthKey);
+
+      if (claimErr) throw claimErr;
+
+      for (const c of claims ?? []) {
+        claimCount[c.user_id] = (claimCount[c.user_id] ?? 0) + 1;
+      }
     }
 
-    // 3. Update each referral row
+    // 3. Update each referral row only when status, count, or month changed
     let updated = 0;
     for (const ref of referrals) {
       const activeDays = claimCount[ref.referred_id] ?? 0;
-      const newStatus  = activeDays >= 10 ? "active" : "pending";
+      const newStatus = activeDays >= requiredActiveDays ? "active" : "pending";
 
-      // Reset active_days if we're in a new month
-      const isNewMonth = ref.month_key && ref.month_key !== monthKey;
-
-      const updates: any = {
-        active_days_this_month: isNewMonth ? activeDays : activeDays,
-        status: isNewMonth ? (activeDays >= 10 ? "active" : "pending") : newStatus,
-        month_key: monthKey,
-      };
-
-      // Only write if something changed
       const changed =
         ref.active_days_this_month !== activeDays ||
-        ref.status !== updates.status ||
+        ref.status !== newStatus ||
         ref.month_key !== monthKey;
 
       if (changed) {
         const { error: updateErr } = await supabaseAdmin
           .from("referrals")
-          .update(updates)
+          .update({
+            active_days_this_month: activeDays,
+            status: newStatus,
+            month_key: monthKey,
+          })
           .eq("id", ref.id);
 
         if (updateErr) {
@@ -88,7 +93,16 @@ export async function updateReferralStatus() {
     }
 
     console.log(`[cron] updateReferralStatus done — ${updated}/${referrals.length} rows updated`);
+    return { ok: true, month: monthKey, total: referrals.length, updated };
   } catch (err: any) {
-    console.error("[cron] updateReferralStatus error:", err.message);
+    const message = err?.message ?? String(err);
+    if (isPermissionDeniedError(err)) {
+      console.error(
+        `[cron] updateReferralStatus permission error: ${message} — verify migration 0004 is applied and SUPABASE_SERVICE_ROLE_KEY uses the service_role/secret key.`
+      );
+    } else {
+      console.error("[cron] updateReferralStatus error:", message);
+    }
+    return { ok: false, month: monthKey, total: 0, updated: 0, error: message };
   }
 }

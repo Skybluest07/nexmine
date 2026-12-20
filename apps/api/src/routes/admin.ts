@@ -10,28 +10,26 @@ import { getPlatformConfig, setPlatformConfigValues } from "../services/configSe
 import { recordActivity, recordAdminAudit, recordLedger } from "../services/ledger.js";
 import { verifyTonIncomingPayment } from "../services/tonVerify.js";
 import { broadcastTelegramMessage, getBot, syncTelegramWebhook } from "../bot/index.js";
+import { updateReferralStatus } from "../cron/updateReferralStatus.js";
 
 export const adminRouter = Router();
 
 const loginLimiter = rateLimit({ name: "admin-login", windowMs: 15 * 60 * 1000, max: 25 });
 
 // ── 1. Auth Status, First-Run Owner Claim & Login ────────────────────────────
-adminRouter.get("/auth/status", async (_req, res) => {
+adminRouter.get("/auth/status", async (_req, res, next) => {
   try {
-    const { count } = await supabaseAdmin
+    const { count, error } = await supabaseAdmin
       .from("admin_users")
       .select("id", { count: "exact", head: true });
+    if (error) return next(error);
     res.json({
       initialized: (count ?? 0) > 0,
       envSecretConfigured: Boolean(config.admin.envSecret),
       usingMockDb: isUsingMockDb,
     });
-  } catch {
-    res.json({
-      initialized: false,
-      envSecretConfigured: Boolean(config.admin.envSecret),
-      usingMockDb: isUsingMockDb,
-    });
+  } catch (err) {
+    next(err);
   }
 });
 
@@ -43,9 +41,10 @@ const SetupBody = z.object({
 
 adminRouter.post("/auth/setup", loginLimiter, async (req, res, next) => {
   try {
-    const { count } = await supabaseAdmin
+    const { count, error: countErr } = await supabaseAdmin
       .from("admin_users")
       .select("id", { count: "exact", head: true });
+    if (countErr) throw countErr;
     if ((count ?? 0) > 0) {
       return res.status(409).json({ error: "Owner account has already been initialized." });
     }
@@ -1204,6 +1203,24 @@ adminRouter.post("/telegram/sync-webhook", requireAdmin, requireOwner, async (re
       ipAddress: getClientIp(req),
     });
     res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ── 13. Manual Referral Status Recalculation (Owner only) ────────────────────
+adminRouter.post("/referrals/recalculate", requireAdmin, requireOwner, async (req: any, res, next) => {
+  try {
+    const result = await updateReferralStatus();
+    await recordAdminAudit({
+      adminId: req.admin.sub === "env-owner" ? null : req.admin.sub,
+      adminEmail: req.admin.email,
+      action: "referrals_recalculated",
+      targetType: "referrals",
+      afterState: result,
+      ipAddress: getClientIp(req),
+    });
+    res.status(result.ok ? 200 : 500).json(result);
   } catch (err) {
     next(err);
   }

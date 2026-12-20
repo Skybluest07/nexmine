@@ -30,7 +30,11 @@ export async function authenticate() {
 
   // result shape: { accessToken, refreshToken, user, isNewUser, giftClaimed, welcomeTon }
   setApiToken(result.accessToken);
-  await setSupabaseSession(result.accessToken, result.refreshToken);
+  try {
+    await setSupabaseSession(result.accessToken, result.refreshToken);
+  } catch {
+    // Optional browser Realtime session; API Bearer JWT remains authoritative
+  }
 
   currentSession = {
     accessToken: result.accessToken,

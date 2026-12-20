@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const webIndex = path.join(rootDir, "apps/web/dist/index.html");
@@ -27,34 +27,16 @@ async function main() {
   const missingBuilds = [];
   if (!fs.existsSync(webIndex)) missingBuilds.push("build:web");
   if (!fs.existsSync(adminIndex)) missingBuilds.push("build:admin");
+  if (!fs.existsSync(apiEntry)) missingBuilds.push("build:api");
 
   if (missingBuilds.length > 0) {
-    console.log(`[dev] Building missing frontend bundles in parallel: ${missingBuilds.join(", ")}`);
+    console.log(`[dev] Building missing bundles in parallel: ${missingBuilds.join(", ")}`);
     await Promise.all(missingBuilds.map((s) => runBuild(s)));
   }
 
-  const useCompiledApi = fs.existsSync(apiEntry);
-  const localTsx = path.join(rootDir, "apps/api/node_modules/.bin/tsx");
-  const cmd = useCompiledApi ? process.execPath : localTsx;
-  const args = useCompiledApi ? [apiEntry] : ["apps/api/src/index.ts"];
-
-  // Preview runtime sets PORT=8080 for nginx; bind the app server to PORT=3000.
-  const child = spawn(cmd, args, {
-    cwd: rootDir,
-    stdio: "inherit",
-    env: { ...process.env, PORT: "3000" },
-  });
-
-  const forwardSignal = (sig) => {
-    if (!child.killed) child.kill(sig);
-  };
-  process.on("SIGTERM", () => forwardSignal("SIGTERM"));
-  process.on("SIGINT", () => forwardSignal("SIGINT"));
-
-  child.on("exit", (code, signal) => {
-    if (signal) process.exit(0);
-    process.exit(code ?? 0);
-  });
+  // Preview runtime sets PORT=8080 for nginx; bind the app server directly to PORT=3000 in-process.
+  process.env.PORT = "3000";
+  await import(pathToFileURL(apiEntry).href);
 }
 
 main().catch((err) => {

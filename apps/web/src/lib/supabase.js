@@ -3,14 +3,32 @@
 // a safe no-op stub is exported so the app runs cleanly without external keys.
 import { createClient } from "@supabase/supabase-js";
 
-const url = import.meta.env.VITE_SUPABASE_URL;
-const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
+const url = String(import.meta.env.VITE_SUPABASE_URL ?? "").trim();
+const anonKey = String(import.meta.env.VITE_SUPABASE_ANON_KEY ?? "").trim();
 
-const hasSupabaseConfig = Boolean(url && anonKey);
+function isPlaceholderSupabaseUrl(rawUrl) {
+  if (!rawUrl) return true;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!/^https?:$/i.test(parsed.protocol)) return true;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === "placeholder.supabase.co" ||
+      host === "your-project.supabase.co" ||
+      host === "your-project-ref.supabase.co" ||
+      host === "example.supabase.co" ||
+      host.includes("<project")
+    );
+  } catch {
+    return true;
+  }
+}
+
+const hasSupabaseConfig = Boolean(url && anonKey && !isPlaceholderSupabaseUrl(url));
 
 if (!hasSupabaseConfig) {
   console.warn(
-    "[novamine] Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY — using no-op Supabase client stub"
+    "[nexmine] Missing or placeholder VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY — using no-op Supabase client stub"
   );
 }
 

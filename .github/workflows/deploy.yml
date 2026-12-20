@@ -353,6 +353,15 @@ jobs:
             fi
           }
           check_url "API /health" "${PUBLIC_API_URL%/}/health"
+          HEALTH_JSON=$(curl -sS --max-time 15 "${PUBLIC_API_URL%/}/health")
+          echo "API /health body: $HEALTH_JSON"
+          node -e '
+            const d = JSON.parse(process.argv[1]);
+            if (d.ok !== true) throw new Error("Health check ok !== true");
+            if (d.db !== "supabase") throw new Error("Expected db=supabase, got " + d.db);
+            if (d.dbPermissions !== "ok") throw new Error("Database permissions check failed: " + d.dbPermissions + (d.dbFailedTable ? " on table " + d.dbFailedTable : ""));
+            console.log("Verified production DB connection and table permissions.");
+          ' "$HEALTH_JSON"
           check_url "API /shop" "${PUBLIC_API_URL%/}/shop"
           check_url "API /api/admin/auth/status" "${PUBLIC_API_URL%/}/api/admin/auth/status"
           check_url "Customer Mini App" "$PUBLIC_APP_URL"

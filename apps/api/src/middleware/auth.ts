@@ -10,13 +10,19 @@ export async function requireAuth(req: any, res: any, next: any) {
   try {
     const decoded = verifyUserJwt(m[1]);
     req.auth = decoded;
+  } catch {
+    return res.status(401).json({ error: "Invalid or expired token" });
+  }
 
+  try {
     // Enforce account status on the server so suspended/banned accounts cannot mutate economy state
-    const { data: user } = await supabaseAdmin
+    const { data: user, error } = await supabaseAdmin
       .from("users")
       .select("id, status, restriction_reason")
-      .eq("id", decoded.sub)
+      .eq("id", req.auth.sub)
       .maybeSingle();
+
+    if (error) return next(error);
 
     if (!user) {
       return res.status(401).json({ error: "Account not found" });
@@ -32,7 +38,7 @@ export async function requireAuth(req: any, res: any, next: any) {
       });
     }
     next();
-  } catch {
-    return res.status(401).json({ error: "Invalid or expired token" });
+  } catch (err) {
+    return next(err);
   }
 }

@@ -82,41 +82,44 @@ authRouter.post("/telegram", async (req, res, next) => {
       }
 
       if (referrerId) {
+        const now = new Date();
+        const monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
         const { error: refInsErr } = await supabaseAdmin.from("referrals").insert({
           referrer_id: referrerId,
           referred_id: userId,
           status: "pending",
+          month_key: monthKey,
           ton_earned: referralTon,
           nova_earned: referralNova,
         });
+        if (refInsErr && refInsErr.code !== "23505") {
+          throw refInsErr;
+        }
         if (!refInsErr) {
           if (referralTon > 0) {
-            const { data: referrer } = await supabaseAdmin
-              .from("users")
-              .select("ton_balance")
-              .eq("id", referrerId)
-              .maybeSingle();
-            if (referrer) {
-              const nextTon = +(Number(referrer.ton_balance ?? 0) + referralTon).toFixed(9);
-              await supabaseAdmin.from("users").update({ ton_balance: nextTon }).eq("id", referrerId);
-              await recordLedger({
-                userId: referrerId,
-                asset: "TON",
-                amount: referralTon,
-                balanceAfter: nextTon,
-                txType: "referral_bonus",
-                referenceType: "user",
-                referenceId: userId,
-                description: "Referral signup bonus",
-                idempotencyKey: `ref_signup_ton:${referrerId}:${userId}`,
-              });
-            }
+            const { data: nextTonData, error: tonRpcErr } = await supabaseAdmin.rpc("atomic_credit_user_ton", {
+              p_user_id: referrerId,
+              p_amount: referralTon,
+            });
+            if (tonRpcErr) throw tonRpcErr;
+            await recordLedger({
+              userId: referrerId,
+              asset: "TON",
+              amount: referralTon,
+              balanceAfter: nextTonData != null ? Number(nextTonData) : null,
+              txType: "referral_bonus",
+              referenceType: "user",
+              referenceId: userId,
+              description: "Referral signup bonus",
+              idempotencyKey: `ref_signup_ton:${referrerId}:${userId}`,
+            });
           }
           if (referralNova > 0) {
-            const { data: novaAfter } = await supabaseAdmin.rpc("increment_user_nova", {
+            const { data: novaAfter, error: novaRpcErr } = await supabaseAdmin.rpc("increment_user_nova", {
               p_user_id: referrerId,
               p_amount: referralNova,
             });
+            if (novaRpcErr) throw novaRpcErr;
             await recordLedger({
               userId: referrerId,
               asset: "NOVA",
@@ -143,7 +146,7 @@ authRouter.post("/telegram", async (req, res, next) => {
         });
       }
       userId = existing.id;
-      await supabaseAdmin
+      const { error: updErr } = await supabaseAdmin
         .from("users")
         .update({
           username: tg.username ?? null,
@@ -153,6 +156,7 @@ authRouter.post("/telegram", async (req, res, next) => {
           last_seen_at: new Date().toISOString(),
         })
         .eq("id", userId);
+      if (updErr) throw updErr;
     }
 
     const accessToken = signUserJwt({
@@ -161,11 +165,12 @@ authRouter.post("/telegram", async (req, res, next) => {
       username: tg.username,
     });
 
-    const { data: freshUser } = await supabaseAdmin
+    const { data: freshUser, error: freshErr } = await supabaseAdmin
       .from("users")
       .select("gift_claimed, ton_balance, status")
       .eq("id", userId)
       .single();
+    if (freshErr) throw freshErr;
 
     res.json({
       accessToken,

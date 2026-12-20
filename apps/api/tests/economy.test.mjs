@@ -376,4 +376,119 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     const meRes = await req("/me", { token: userToken });
     assert.ok(meRes.body.announcements.some((a) => a.title === "Welcome to NEXMINE"));
   });
+
+  it("reports dbPermissions in /health and isolates user records across accounts", async () => {
+    const health = await req("/health");
+    assert.equal(health.status, 200);
+    assert.equal(health.body.dbPermissions, "memory");
+
+    // Returning user login succeeds without duplicating account or welcome bonus
+    const returning = await req("/auth/telegram", {
+      method: "POST",
+      body: { initData: makeDevInitData({ id: 9001002, username: "bob_miner" }) },
+    });
+    assert.equal(returning.status, 200);
+    assert.equal(returning.body.isNewUser, false);
+    assert.equal(returning.body.user.id, userId);
+
+    // User A cannot see User B's referrals or transactions
+    const bobRefs = await req("/referrals", { token: userToken });
+    assert.equal(bobRefs.status, 200);
+    assert.equal(bobRefs.body.total, 0);
+
+    const bobTx = await req("/me/transactions", { token: userToken });
+    assert.equal(bobTx.status, 200);
+    assert.ok(bobTx.body.transactions.every((t) => !String(t.tx_type).includes("referral_bonus")));
+
+    // Missing Bearer token rejected cleanly on protected endpoints
+    const noAuth = await req("/me");
+    assert.equal(noAuth.status, 401);
+  });
+
+  it("runs referral recalculation cron job and qualifies active referrals", async () => {
+    // Lower active-days threshold to 1 (bob_miner already claimed today's streak)
+    const cfgRes = await req("/api/admin/settings", {
+      method: "PATCH",
+      token: adminToken,
+      body: { settings: { referral_active_days_required: 1 } },
+    });
+    assert.equal(cfgRes.status, 200);
+
+    // Non-admin JWT must not trigger referral recalculation
+    const userTry = await req("/api/admin/referrals/recalculate", { method: "POST", token: userToken });
+    assert.equal(userTry.status, 401);
+
+    // Owner triggers recalculation — verifies referrals + streak_claims access end-to-end
+    const recalc = await req("/api/admin/referrals/recalculate", { method: "POST", token: adminToken });
+    assert.equal(recalc.status, 200);
+    assert.equal(recalc.body.ok, true);
+    assert.equal(recalc.body.total, 1);
+    assert.equal(recalc.body.updated, 1);
+
+    // Unsuspend alice_ref so we can read her updated referral qualification count
+    await req(`/api/admin/users/${referrerId}/status`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { status: "active", reason: "Restore after test" },
+    });
+    const refList = await req("/referrals", { token: referrerToken });
+    assert.equal(refList.status, 200);
+    assert.equal(refList.body.qualified, 1);
+  });
+
+  it("fails fast in production when Supabase credentials are missing, placeholders, or publishable keys", async () => {
+    const entry = path.resolve(__dirname, "../dist/index.js");
+
+    async function runWithEnv(extraEnv) {
+      return await new Promise((resolve) => {
+        let stderr = "";
+        const proc = spawn(process.execPath, [entry], {
+          env: {
+            ...process.env,
+            PORT: "3097",
+            NODE_ENV: "production",
+            ALLOW_MEMORY_DB_IN_PROD: "",
+            ...extraEnv,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        proc.stderr.on("data", (chunk) => { stderr += String(chunk); });
+        const timer = setTimeout(() => { proc.kill("SIGKILL"); resolve({ code: null, stderr }); }, 4000);
+        proc.on("exit", (code) => { clearTimeout(timer); resolve({ code, stderr }); });
+      });
+    }
+
+    const missing = await runWithEnv({
+      SUPABASE_URL: "",
+      SUPABASE_SERVICE_ROLE_KEY: "",
+      SUPABASE_JWT_SECRET: "",
+    });
+    assert.equal(missing.code, 1);
+    assert.match(missing.stderr, /FATAL production configuration error/);
+
+    const placeholder = await runWithEnv({
+      SUPABASE_URL: "https://your-project.supabase.co",
+      SUPABASE_SERVICE_ROLE_KEY: "sb_secret_test_only",
+      SUPABASE_JWT_SECRET: "test-prod-jwt-secret",
+    });
+    assert.equal(placeholder.code, 1);
+    assert.match(placeholder.stderr, /SUPABASE_URL/);
+
+    const wrongKey = await runWithEnv({
+      SUPABASE_URL: "https://example-real-ref.supabase.co",
+      SUPABASE_SERVICE_ROLE_KEY: "sb_publishable_wrong_key_type",
+      SUPABASE_JWT_SECRET: "test-prod-jwt-secret",
+    });
+    assert.equal(wrongKey.code, 1);
+    assert.match(wrongKey.stderr, /publishable/i);
+
+    const anonJwt = `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ role: "anon" })).toString("base64url")}.sig`;
+    const wrongJwt = await runWithEnv({
+      SUPABASE_URL: "https://example-real-ref.supabase.co",
+      SUPABASE_SERVICE_ROLE_KEY: anonJwt,
+      SUPABASE_JWT_SECRET: "test-prod-jwt-secret",
+    });
+    assert.equal(wrongJwt.code, 1);
+    assert.match(wrongJwt.stderr, /role "anon"/i);
+  });
 });

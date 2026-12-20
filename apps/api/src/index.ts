@@ -23,9 +23,15 @@ import { adsRouter } from "./routes/ads.js";
 import { errorHandler } from "./middleware/error.js";
 import { rateLimit } from "./middleware/rateLimit.js";
 import { attachTelegramWebhook, startBot, getBot } from "./bot/index.js";
-import { isUsingMockDb } from "./lib/supabase.js";
+import { isUsingMockDb, verifyDatabaseAccess, type DbAccessCheck } from "./lib/supabase.js";
 import { getPlatformConfig } from "./services/configService.js";
 import { updateReferralStatus } from "./cron/updateReferralStatus.js";
+
+let lastDbAccessCheck: DbAccessCheck = {
+  ok: isUsingMockDb,
+  status: isUsingMockDb ? "memory" : "error",
+  checkedTables: [],
+};
 
 const app = express();
 app.set("trust proxy", 1);
@@ -79,6 +85,8 @@ app.get("/health", (_req, res) =>
     service: "nexmine-api",
     commit: config.commit,
     db: isUsingMockDb ? "memory" : "supabase",
+    dbPermissions: lastDbAccessCheck.status,
+    ...(lastDbAccessCheck.failedTable ? { dbFailedTable: lastDbAccessCheck.failedTable } : {}),
     bot: getBot() ? "active" : "unconfigured",
     webhookConfigured: Boolean(config.isProd && config.bot.token && /^https:\/\//i.test(config.bot.publicUrl)),
     tonVerify: config.ton.walletAddress ? "configured" : "unconfigured",
@@ -179,4 +187,19 @@ function scheduleDailyCron() {
   if (typeof initial.unref === "function") initial.unref();
 }
 
-scheduleDailyCron();
+async function initStartupDiagnostics() {
+  lastDbAccessCheck = await verifyDatabaseAccess();
+  if (lastDbAccessCheck.ok) {
+    console.log(`[db] access verified (mode=${lastDbAccessCheck.status}, tables=${lastDbAccessCheck.checkedTables.length})`);
+  } else {
+    console.error(
+      `[db] FATAL access check failed on table "${lastDbAccessCheck.failedTable}" (status=${lastDbAccessCheck.status}, code=${lastDbAccessCheck.code ?? "n/a"}): ${lastDbAccessCheck.message}`
+    );
+  }
+  scheduleDailyCron();
+}
+
+initStartupDiagnostics().catch((err) => {
+  console.error("[db] startup check error:", err?.message ?? err);
+  scheduleDailyCron();
+});

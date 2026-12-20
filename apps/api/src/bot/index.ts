@@ -147,28 +147,37 @@ async function ensureTelegramUserRegistered(from: any, startParam: string | null
       });
 
       if (referrerId) {
-        await supabaseAdmin
+        const now = new Date();
+        const monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+        const { error: refInsErr } = await supabaseAdmin
           .from("referrals")
-          .insert({ referrer_id: referrerId, referred_id: inserted.id, status: "pending", ton_earned: referralTon });
-        const { data: ref } = await supabaseAdmin
-          .from("users")
-          .select("ton_balance")
-          .eq("id", referrerId)
-          .maybeSingle();
-        if (ref) {
-          const nextTon = +(Number(ref.ton_balance ?? 0) + referralTon).toFixed(9);
-          await supabaseAdmin.from("users").update({ ton_balance: nextTon }).eq("id", referrerId);
-          await recordLedger({
-            userId: referrerId,
-            asset: "TON",
-            amount: referralTon,
-            balanceAfter: nextTon,
-            txType: "referral_bonus",
-            referenceType: "user",
-            referenceId: inserted.id,
-            description: "Referral signup bonus",
-            idempotencyKey: `ref_signup:${referrerId}:${inserted.id}`,
+          .insert({
+            referrer_id: referrerId,
+            referred_id: inserted.id,
+            status: "pending",
+            month_key: monthKey,
+            ton_earned: referralTon,
           });
+        if (!refInsErr && referralTon > 0) {
+          const { data: nextTonData, error: tonRpcErr } = await supabaseAdmin.rpc("atomic_credit_user_ton", {
+            p_user_id: referrerId,
+            p_amount: referralTon,
+          });
+          if (!tonRpcErr) {
+            await recordLedger({
+              userId: referrerId,
+              asset: "TON",
+              amount: referralTon,
+              balanceAfter: nextTonData != null ? Number(nextTonData) : null,
+              txType: "referral_bonus",
+              referenceType: "user",
+              referenceId: inserted.id,
+              description: "Referral signup bonus",
+              idempotencyKey: `ref_signup_ton:${referrerId}:${inserted.id}`,
+            });
+          } else {
+            console.error("[bot] atomic_credit_user_ton failed:", tonRpcErr.message);
+          }
         }
       }
     }
@@ -348,15 +357,37 @@ export async function startBot(app: Express) {
       } else {
         console.error(`[bot] webhook verification issue: ${result.reason}`);
       }
-    } catch (err) {
-      console.error("[bot] failed to register/verify webhook:", err);
+    } catch (err: any) {
+      const code = err?.error_code ?? err?.status ?? "unknown";
+      if (code === 401 || code === 404) {
+        botInstance = null;
+      }
+      console.error(`[bot] failed to register/verify webhook (status=${code}); API continues running.`);
     }
   } else if (config.isProd) {
     console.warn("[bot] PUBLIC_API_URL is not https:// — skipping webhook registration");
   } else {
-    bot.start({
-      onStart: (info) => console.log(`[bot] long-polling as @${info.username}`),
-    });
+    try {
+      const info = await bot.api.getMe();
+      console.log(`[bot] verified @${info.username}; starting long-polling`);
+    } catch (err: any) {
+      botInstance = null;
+      const code = err?.error_code ?? err?.status ?? "unknown";
+      console.warn(
+        `[bot] Telegram getMe failed (status=${code}) — bot disabled; API and preview continue running. Check BOT_TOKEN in your environment settings.`
+      );
+      return;
+    }
+
+    bot
+      .start({
+        onStart: (info) => console.log(`[bot] long-polling as @${info.username}`),
+      })
+      .catch((err: any) => {
+        botInstance = null;
+        const code = err?.error_code ?? err?.status ?? "unknown";
+        console.warn(`[bot] long-polling stopped (status=${code}) — API continues running.`);
+      });
   }
 }
 
