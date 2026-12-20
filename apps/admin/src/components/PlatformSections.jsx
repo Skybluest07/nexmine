@@ -38,11 +38,13 @@ export function AnnouncementsSection({ toast }) {
     setBusy(true);
     try {
       const res = await adminApi.createAnnouncement(form);
-      const sent = res.delivery?.sentCount ?? 0;
+      const queued = Boolean(res.delivery?.queued);
       toast(
-        form.sendNow
-          ? `Announcement published. Telegram delivered: ${sent}.`
-          : "Announcement saved as draft.",
+        !form.sendNow
+          ? "Announcement saved as draft."
+          : queued
+          ? "Announcement published. Telegram broadcast queued in background."
+          : "Announcement published in-app.",
         "ok"
       );
       setForm({ title: "", body: "", audience: "all", channel: "both", pinned: false, sendNow: true });
@@ -381,10 +383,12 @@ export function AdminsSection({ currentAdmin, toast }) {
   );
 }
 
-export function SettingsSection({ toast }) {
+export function SettingsSection({ currentAdmin, toast }) {
   const [settings, setSettings] = useState(null);
   const [env, setEnv] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [syncingWebhook, setSyncingWebhook] = useState(false);
+  const isOwner = currentAdmin?.role === "owner";
 
   const load = useCallback(async () => {
     try {
@@ -464,7 +468,7 @@ export function SettingsSection({ toast }) {
             <input className="adm-input mono" type="number" step="0.01" min="0" value={settings.welcome_ton ?? 0} onChange={(e) => setSettings({ ...settings, welcome_ton: e.target.value })} />
           </div>
           <div className="adm-field">
-            <label className="adm-label">Hash-to-TON rate (Hashes per 1 TON)</label>
+            <label className="adm-label">Hash-to-TON rate (TON per 1 Hash)</label>
             <input className="adm-input mono" type="number" step="0.0001" min="0.0001" value={settings.swap_hash_to_ton_rate ?? 11.5054} onChange={(e) => setSettings({ ...settings, swap_hash_to_ton_rate: e.target.value })} />
           </div>
           <div className="adm-field">
@@ -502,10 +506,36 @@ export function SettingsSection({ toast }) {
       </div>
 
       <div className="adm-card">
-        <div className="adm-card-title" style={{ marginBottom: 12 }}>Server Environment Status (Read-Only)</div>
+        <div className="adm-card-head" style={{ marginBottom: 12 }}>
+          <div className="adm-card-title">Server Environment Status (Read-Only)</div>
+          {isOwner && (
+            <button
+              type="button"
+              className="adm-btn adm-btn-sm"
+              disabled={syncingWebhook}
+              onClick={async () => {
+                setSyncingWebhook(true);
+                try {
+                  const res = await adminApi.syncWebhook();
+                  toast(`Webhook synced: ${res.url}`, "ok");
+                } catch (err) {
+                  toast(err.message, "err");
+                } finally {
+                  setSyncingWebhook(false);
+                }
+              }}
+            >
+              {syncingWebhook ? "Syncing..." : "Sync Telegram Webhook"}
+            </button>
+          )}
+        </div>
         <dl className="adm-kv">
           <dt>Supabase Connected</dt><dd><span className={env?.supabaseConnected ? "adm-state adm-state-ok" : "adm-state adm-state-warn"}>{env?.supabaseConnected ? "connected" : "in-memory stub"}</span></dd>
           <dt>Telegram Bot</dt><dd><span className={env?.botConfigured ? "adm-state adm-state-ok" : "adm-state adm-state-warn"}>{env?.botConfigured ? "configured" : "missing BOT_TOKEN"}</span></dd>
+          <dt>TELEGRAM_WEBHOOK_SECRET</dt><dd><span className={env?.webhookSecretConfigured ? "adm-state adm-state-ok" : "adm-state adm-state-warn"}>{env?.webhookSecretConfigured ? "configured" : "not set"}</span></dd>
+          <dt>ADMIN_BOOTSTRAP_SECRET</dt><dd><span className={env?.bootstrapSecretConfigured ? "adm-state adm-state-ok" : "adm-state adm-state-warn"}>{env?.bootstrapSecretConfigured ? "configured" : "not set"}</span></dd>
+          <dt>AD_POSTBACK_SECRET</dt><dd><span className={env?.adPostbackConfigured ? "adm-state adm-state-ok" : "adm-state adm-state-warn"}>{env?.adPostbackConfigured ? "configured" : "not set"}</span></dd>
+          <dt>TONCENTER_API_KEY</dt><dd><span className={env?.toncenterApiKeyConfigured ? "adm-state adm-state-ok" : "adm-state adm-state-warn"}>{env?.toncenterApiKeyConfigured ? "configured" : "not set (public tier)"}</span></dd>
           <dt>TON Wallet</dt><dd className="mono">{env?.tonWalletAddress || "Not configured (TON_WALLET_ADDRESS)"}</dd>
         </dl>
       </div>

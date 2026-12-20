@@ -6,17 +6,27 @@ export declare const BRAND: {
   UNIT_LEGACY: string;
 };
 
+export interface PowerBreakdown {
+  basePower?: number;
+  purchasedPower?: number;
+  bonusPower?: number;
+}
+
 export declare const MINING: {
   SESSION_DURATION_MS: number;
   DEFAULT_POWER: number;
   NOVA_PER_CLAIM: number;
-  hashesPerSession(power: number, multiplier?: number): number;
-  dailyTon(power: number, rate?: number, multiplier?: number): number;
+  BASE_RATES: Record<number, number>;
+  baseHashesPerSession(basePower: number, multiplier?: number): number;
+  purchasedBonusDailyTon(purchasedPower: number, tierList?: Array<Record<string, any>>): number;
+  hashesPerSession(powerOrBreakdown: number | PowerBreakdown, multiplier?: number, rate?: number): number;
+  dailyTon(powerOrBreakdown: number | PowerBreakdown, rate?: number, multiplier?: number): number;
+  totalPower(basePower: number, purchasedPower?: number, bonusPower?: number): number;
 };
 
-export declare const NOVA_POWER_TIERS: Array<{ minNova: number; power: number; label: string }>;
+export declare const NOVA_POWER_TIERS: Array<{ minNova: number; power: number; label: string; emoji: string }>;
 export declare function miningPowerFromNova(nova: number | null | undefined): number;
-export declare function tierFromNova(nova: number | null | undefined): { minNova: number; power: number; label: string };
+export declare function tierFromNova(nova: number | null | undefined): { minNova: number; power: number; label: string; emoji: string };
 
 export declare const ADMIN_RATES: {
   TON_TO_NOVA: number;
@@ -44,6 +54,7 @@ export declare const SHOP: {
 
 export declare const SLOTS: {
   SYMBOLS: string[];
+  SYMBOL_META: Record<string, { emoji: string; label: string; triple: number }>;
   TRIPLE_REWARDS: Record<string, number>;
   TWO_MATCH_REWARD: number;
   COOLDOWN_MIN_SEC: number;

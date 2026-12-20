@@ -93,6 +93,9 @@ function createMockSupabase() {
       if (copy.hashes === undefined) copy.hashes = 0;
       if (copy.ton_balance === undefined) copy.ton_balance = 0;
       if (copy.mining_power === undefined) copy.mining_power = 1000;
+      if (copy.base_mining_power === undefined) copy.base_mining_power = 1000;
+      if (copy.purchased_mining_power === undefined) copy.purchased_mining_power = 0;
+      if (copy.bonus_mining_power === undefined) copy.bonus_mining_power = 0;
       if (copy.daily_rate === undefined) copy.daily_rate = 0.00036;
       if (copy.gift_claimed === undefined) copy.gift_claimed = false;
       if (!copy.status) copy.status = "active";
@@ -116,6 +119,7 @@ function createMockSupabase() {
       if (!copy.id) copy.id = crypto.randomUUID();
       if (!copy.status) copy.status = "pending";
       if (!copy.verification_status) copy.verification_status = "pending_verification";
+      if (copy.chain_tx_hash === undefined) copy.chain_tx_hash = null;
       if (!copy.created_at) copy.created_at = now;
     } else if (table === "referrals") {
       if (!copy.id) copy.id = crypto.randomUUID();
@@ -188,9 +192,28 @@ function createMockSupabase() {
   };
 
   const checkUnique = (table: string, rows: Row[], item: Row): string | null => {
-    if (table === "shop_purchases" && item.tx_hash) {
-      if (rows.some((r) => r.tx_hash === item.tx_hash)) {
+    if (table === "shop_purchases") {
+      if (item.tx_hash && rows.some((r) => r.tx_hash === item.tx_hash)) {
         return "Duplicate transaction hash";
+      }
+      if (item.chain_tx_hash && rows.some((r) => r.chain_tx_hash === item.chain_tx_hash)) {
+        return "Duplicate on-chain transaction hash";
+      }
+    }
+    if (table === "dice_rolls" && item.user_id && item.rolled_at) {
+      const day = String(item.rolled_at).slice(0, 10);
+      if (rows.some((r) => r.user_id === item.user_id && String(r.rolled_at ?? "").slice(0, 10) === day)) {
+        return "Already rolled today";
+      }
+    }
+    if (table === "mining_sessions" && item.user_id && !item.claimed_at) {
+      if (rows.some((r) => r.user_id === item.user_id && !r.claimed_at)) {
+        return "Mining session already active";
+      }
+    }
+    if (table === "ad_events" && item.nonce) {
+      if (rows.some((r) => r.nonce === item.nonce)) {
+        return "Duplicate ad nonce";
       }
     }
     if (table === "tasks_completed") {
@@ -242,6 +265,36 @@ function createMockSupabase() {
     let mode: "many" | "single" | "maybeSingle" = "many";
 
     const execute = async () => {
+      if (action === "select" && table === "leaderboard_public") {
+        let rows = getTable("users")
+          .filter((u) => !u.status || u.status === "active")
+          .map((u) => ({
+            id: u.id,
+            display_name: u.username ?? u.first_name ?? "Miner",
+            photo_url: u.photo_url ?? null,
+            mining_power: Number(u.mining_power ?? 1000),
+            daily_rate: Number(u.daily_rate ?? 0.00036),
+          }));
+        rows = rows.filter((r) => filters.every((fn) => fn(r)));
+        const totalCount = rows.length;
+        if (orderSpec) {
+          const { col, ascending } = orderSpec;
+          rows = [...rows].sort((a: any, b: any) => {
+            const av = a[col];
+            const bv = b[col];
+            if (av === bv) return 0;
+            if (av === undefined || av === null) return ascending ? -1 : 1;
+            if (bv === undefined || bv === null) return ascending ? 1 : -1;
+            return av < bv ? (ascending ? -1 : 1) : ascending ? 1 : -1;
+          });
+        }
+        if (offsetCount > 0 || limitCount !== null) {
+          rows = rows.slice(offsetCount, limitCount !== null ? offsetCount + limitCount : undefined);
+        }
+        if (selectOpts.head) return { data: null, count: totalCount, error: null };
+        return { data: rows, count: selectOpts.count ? totalCount : undefined, error: null };
+      }
+
       const rows = getTable(table);
 
       if (action === "insert") {
@@ -464,6 +517,213 @@ function createMockSupabase() {
           error: null,
         };
       }
+      if (fnName === "atomic_claim_mining_session") {
+        const session = getTable("mining_sessions").find(
+          (s) => s.id === args.p_session_id && s.user_id === args.p_user_id && !s.claimed_at
+        );
+        if (!session) return { data: null, error: { message: "Session already claimed or not found" } };
+        const user = getTable("users").find((u) => u.id === args.p_user_id);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        session.claimed_at = new Date().toISOString();
+        session.hashes_earned = Number(args.p_hashes_earned ?? 0);
+        user.hashes = +(Number(user.hashes ?? 0) + Math.max(0, Number(args.p_hashes_earned ?? 0))).toFixed(8);
+        user.nova = Number(user.nova ?? 0) + Math.max(0, Number(args.p_nova_earned ?? 0));
+        user.base_mining_power = Math.max(Number(user.base_mining_power ?? 1000), Math.max(1000, Number(args.p_base_power ?? 1000)));
+        user.mining_power = user.base_mining_power + Number(user.purchased_mining_power ?? 0) + Number(user.bonus_mining_power ?? 0);
+        user.daily_rate = Math.max(0, Number(args.p_daily_rate ?? user.daily_rate ?? 0));
+        return {
+          data: [{
+            new_hashes: user.hashes,
+            new_nova: user.nova,
+            new_ton: user.ton_balance,
+            new_mining_power: user.mining_power,
+            new_base_power: user.base_mining_power,
+            new_purchased_power: Number(user.purchased_mining_power ?? 0),
+            new_bonus_power: Number(user.bonus_mining_power ?? 0),
+          }],
+          error: null,
+        };
+      }
+      if (fnName === "atomic_claim_streak") {
+        const claims = getTable("streak_claims");
+        if (claims.some((c) => c.user_id === args.p_user_id && c.month === args.p_month && c.day === args.p_day)) {
+          return { data: null, error: { code: "23505", message: "Already claimed today" } };
+        }
+        const user = getTable("users").find((u) => u.id === args.p_user_id);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        claims.push(withDefaults("streak_claims", {
+          user_id: args.p_user_id,
+          month: args.p_month,
+          day: args.p_day,
+          nova_award: Math.max(0, Number(args.p_nova_award ?? 0)),
+          ton_award: Math.max(0, Number(args.p_ton_award ?? 0)),
+        }));
+        user.nova = Number(user.nova ?? 0) + Math.max(0, Number(args.p_nova_award ?? 0));
+        user.ton_balance = +(Number(user.ton_balance ?? 0) + Math.max(0, Number(args.p_ton_award ?? 0))).toFixed(9);
+        return { data: [{ new_nova: user.nova, new_ton: user.ton_balance }], error: null };
+      }
+      if (fnName === "atomic_confirm_shop_purchase") {
+        const row = getTable("shop_purchases").find((p) => p.id === args.p_purchase_id && p.status === "pending");
+        if (!row) return { data: null, error: { message: "Purchase already processed or not found" } };
+        const user = getTable("users").find((u) => u.id === row.user_id);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        row.status = "confirmed";
+        row.verification_status = args.p_verification_status ?? row.verification_status;
+        if (args.p_note !== null && args.p_note !== undefined) row.verification_note = args.p_note;
+        row.confirmed_at = new Date().toISOString();
+        row.processed_by = args.p_admin_id ?? null;
+        const granted = Number(row.nova_granted ?? 0);
+        user.nova = Number(user.nova ?? 0) + granted;
+        user.purchased_mining_power = Number(user.purchased_mining_power ?? 0) + granted;
+        if (args.p_base_power != null) {
+          user.base_mining_power = Math.max(Number(user.base_mining_power ?? 1000), Number(args.p_base_power));
+        }
+        user.mining_power = Number(user.base_mining_power ?? 1000) + Number(user.purchased_mining_power ?? 0) + Number(user.bonus_mining_power ?? 0);
+        if (args.p_daily_rate != null) user.daily_rate = Number(args.p_daily_rate);
+        return {
+          data: [{
+            user_id: row.user_id,
+            tier_id: row.tier_id,
+            nova_granted: granted,
+            ton_paid: row.ton_paid,
+            new_nova: user.nova,
+            new_mining_power: user.mining_power,
+            new_purchased_power: user.purchased_mining_power,
+          }],
+          error: null,
+        };
+      }
+      if (fnName === "atomic_reject_withdrawal_refund") {
+        const row = getTable("withdrawals").find((w) => w.id === args.p_withdrawal_id && w.status === "pending");
+        if (!row) return { data: null, error: { message: "Withdrawal already processed or not found" } };
+        const user = getTable("users").find((u) => u.id === row.user_id);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        row.status = "rejected";
+        row.notes = args.p_notes ?? null;
+        row.processed_at = new Date().toISOString();
+        row.processed_by = args.p_admin_id ?? null;
+        user.ton_balance = +(Number(user.ton_balance ?? 0) + Number(row.amount_ton ?? 0)).toFixed(9);
+        return {
+          data: [{ user_id: row.user_id, amount_ton: row.amount_ton, new_ton: user.ton_balance }],
+          error: null,
+        };
+      }
+      if (fnName === "atomic_adjust_user_balance") {
+        const user = getTable("users").find((u) => u.id === args.p_user_id);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        const asset = String(args.p_asset);
+        const delta = Number(args.p_amount);
+        let beforeVal = 0;
+        let afterVal = 0;
+        if (asset === "NOVA") {
+          beforeVal = Number(user.nova ?? 0);
+          afterVal = Math.round(beforeVal + delta);
+          if (afterVal < 0) return { data: null, error: { message: "Adjustment would make NOVA balance negative" } };
+          user.nova = afterVal;
+          if (args.p_base_power != null) user.base_mining_power = Math.max(1000, Number(args.p_base_power));
+          user.mining_power = Number(user.base_mining_power ?? 1000) + Number(user.purchased_mining_power ?? 0) + Number(user.bonus_mining_power ?? 0);
+        } else if (asset === "HASHES") {
+          beforeVal = Number(user.hashes ?? 0);
+          afterVal = +(beforeVal + delta).toFixed(8);
+          if (afterVal < 0) return { data: null, error: { message: "Adjustment would make HASHES balance negative" } };
+          user.hashes = afterVal;
+        } else if (asset === "TON") {
+          beforeVal = Number(user.ton_balance ?? 0);
+          afterVal = +(beforeVal + delta).toFixed(9);
+          if (afterVal < 0) return { data: null, error: { message: "Adjustment would make TON balance negative" } };
+          user.ton_balance = afterVal;
+        } else {
+          return { data: null, error: { message: "Unsupported asset" } };
+        }
+        return {
+          data: [{
+            before_val: beforeVal,
+            after_val: afterVal,
+            new_nova: user.nova,
+            new_hashes: user.hashes,
+            new_ton: user.ton_balance,
+            new_mining_power: user.mining_power,
+            new_base_power: user.base_mining_power,
+            new_purchased_power: user.purchased_mining_power,
+          }],
+          error: null,
+        };
+      }
+      if (fnName === "atomic_reward_ad_event") {
+        const evt = getTable("ad_events").find((e) => e.id === args.p_event_id && e.status !== "rewarded");
+        if (!evt) return { data: null, error: { message: "Ad event already rewarded or not found" } };
+        const user = getTable("users").find((u) => u.id === evt.user_id);
+        if (!user) return { data: null, error: { message: "User not found" } };
+        evt.status = "rewarded";
+        evt.completed_at = new Date().toISOString();
+        const reward = Math.max(0, Number(evt.reward_nova ?? 0));
+        user.nova = Number(user.nova ?? 0) + reward;
+        return { data: [{ user_id: evt.user_id, reward_nova: reward, new_nova: user.nova }], error: null };
+      }
+      if (fnName === "admin_overview_aggregates") {
+        const now = Date.now();
+        const dayAgo = new Date(now - 86400_000).toISOString();
+        const weekAgo = new Date(now - 7 * 86400_000).toISOString();
+        const users = getTable("users");
+        const sessions = getTable("mining_sessions");
+        const withdrawals = getTable("withdrawals");
+        const purchases = getTable("shop_purchases");
+        const referrals = getTable("referrals");
+        const ledger = getTable("ledger_transactions");
+        const pendingW = withdrawals.filter((w) => w.status === "pending");
+        const sentW = withdrawals.filter((w) => w.status === "sent");
+        const confirmedP = purchases.filter((p) => p.status === "confirmed");
+        return {
+          data: {
+            totalUsers: users.length,
+            active24h: users.filter((u) => u.last_seen_at >= dayAgo).length,
+            newToday: users.filter((u) => u.created_at >= dayAgo).length,
+            newWeek: users.filter((u) => u.created_at >= weekAgo).length,
+            suspendedCount: users.filter((u) => u.status && u.status !== "active").length,
+            activeSessions: sessions.filter((s) => !s.claimed_at).length,
+            claimedSessions: sessions.filter((s) => !!s.claimed_at).length,
+            totalNovaIssued: ledger.filter((l) => l.asset === "NOVA" && Number(l.amount) > 0).reduce((s, l) => s + Number(l.amount), 0),
+            pendingWithdrawalsCount: pendingW.length,
+            pendingWithdrawalsTon: +pendingW.reduce((s, w) => s + Number(w.amount_ton ?? 0), 0).toFixed(4),
+            completedWithdrawalsCount: sentW.length,
+            completedWithdrawalsTon: +sentW.reduce((s, w) => s + Number(w.amount_ton ?? 0), 0).toFixed(4),
+            totalReferrals: referrals.length,
+            activeReferrals: referrals.filter((r) => r.status === "active" && !r.flagged_abuse).length,
+            flaggedReferrals: referrals.filter((r) => Boolean(r.flagged_abuse)).length,
+            confirmedDepositsTon: +confirmedP.reduce((s, p) => s + Number(p.ton_paid ?? 0), 0).toFixed(4),
+            confirmedOrdersCount: confirmedP.length,
+          },
+          error: null,
+        };
+      }
+      if (fnName === "admin_analytics_aggregates") {
+        const users = getTable("users");
+        const sessions = getTable("mining_sessions");
+        const ledger = getTable("ledger_transactions");
+        const byType: Record<string, { count: number; nova: number; ton: number }> = {};
+        for (const l of ledger) {
+          if (!byType[l.tx_type]) byType[l.tx_type] = { count: 0, nova: 0, ton: 0 };
+          byType[l.tx_type].count += 1;
+          if (l.asset === "NOVA") byType[l.tx_type].nova += Number(l.amount ?? 0);
+          if (l.asset === "TON") byType[l.tx_type].ton += Number(l.amount ?? 0);
+        }
+        const dailySeries: Array<{ date: string; signups: number; claims: number }> = [];
+        for (let i = 6; i >= 0; i--) {
+          const d = new Date(Date.now() - i * 86400_000).toISOString().slice(0, 10);
+          dailySeries.push({
+            date: d,
+            signups: users.filter((u) => String(u.created_at ?? "").startsWith(d)).length,
+            claims: sessions.filter((s) => String(s.claimed_at ?? "").startsWith(d)).length,
+          });
+        }
+        return {
+          data: {
+            dailySeries,
+            ledgerByType: Object.entries(byType).map(([type, v]) => ({ type, ...v })),
+          },
+          error: null,
+        };
+      }
       return { data: null, error: { message: `RPC ${fnName} not implemented` } };
     },
   };
@@ -487,7 +747,7 @@ export const supabaseAdmin: any = isUsingMockDb
 
 export interface DbAccessCheck {
   ok: boolean;
-  status: "ok" | "memory" | "denied" | "error";
+  status: "initializing" | "ok" | "memory" | "denied" | "error";
   checkedTables: string[];
   failedTable?: string;
   code?: string;

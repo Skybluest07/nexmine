@@ -2,7 +2,7 @@ import { Router } from "express";
 import { streakRouter } from "./streak.js";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
-import { miningPowerFromNova } from "@novamine/shared";
+import { MINING, miningPowerFromNova } from "@novamine/shared";
 import { getPlatformConfig } from "../services/configService.js";
 
 export const meRouter = Router();
@@ -19,14 +19,14 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
       { data: session },
       { data: lastSpin },
       { data: todayDice },
-      { count: qualifiedFriends },
+      { data: activeRefs },
       { count: totalReferred },
       { data: announcements },
       cfg,
     ] = await Promise.all([
       supabaseAdmin
         .from("users")
-        .select("id, telegram_id, username, first_name, last_name, photo_url, nova, hashes, ton_balance, daily_rate, mining_power, gift_claimed, status, notifications_muted, created_at, last_seen_at")
+        .select("id, telegram_id, username, first_name, last_name, photo_url, nova, hashes, ton_balance, daily_rate, mining_power, base_mining_power, purchased_mining_power, bonus_mining_power, gift_claimed, status, notifications_muted, created_at, last_seen_at")
         .eq("id", userId)
         .single(),
       supabaseAdmin
@@ -52,7 +52,7 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
         .maybeSingle(),
       supabaseAdmin
         .from("referrals")
-        .select("id", { count: "exact", head: true })
+        .select("id, flagged_abuse")
         .eq("referrer_id", userId)
         .eq("status", "active"),
       supabaseAdmin
@@ -69,6 +69,8 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
     ]);
 
     if (error) throw error;
+
+    const qualifiedFriends = (activeRefs ?? []).filter((r: any) => !r.flagged_abuse).length;
 
     res.json({
       user,
@@ -90,7 +92,7 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
       },
       referrals: {
         total: totalReferred ?? 0,
-        qualified: qualifiedFriends ?? 0,
+        qualified: qualifiedFriends,
         requiredForWithdraw: Number(cfg.withdraw_required_refs ?? 5),
         activeDaysRequired: Number(cfg.referral_active_days_required ?? 10),
       },
@@ -127,16 +129,40 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
 meRouter.patch("/mining-power", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
-    const { data: user, error } = await supabaseAdmin
-      .from("users")
-      .select("nova")
-      .eq("id", userId)
-      .single();
+    const [{ data: user, error }, cfg] = await Promise.all([
+      supabaseAdmin
+        .from("users")
+        .select("nova, base_mining_power, purchased_mining_power, bonus_mining_power")
+        .eq("id", userId)
+        .single(),
+      getPlatformConfig(),
+    ]);
     if (error) throw error;
 
-    const correctPower = miningPowerFromNova(user.nova);
-    await supabaseAdmin.from("users").update({ mining_power: correctPower }).eq("id", userId);
-    res.json({ mining_power: correctPower });
+    const basePower = Math.max(Number(user.base_mining_power ?? 1000), miningPowerFromNova(user.nova));
+    const purchasedPower = Math.max(0, Number(user.purchased_mining_power ?? 0));
+    const bonusPower = Math.max(0, Number(user.bonus_mining_power ?? 0));
+    const totalPower = MINING.totalPower(basePower, purchasedPower, bonusPower);
+    const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
+    const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
+    const dailyRate = MINING.hashesPerSession({ basePower, purchasedPower, bonusPower }, mult, swapRate);
+
+    await supabaseAdmin
+      .from("users")
+      .update({
+        base_mining_power: basePower,
+        mining_power: totalPower,
+        daily_rate: dailyRate,
+      })
+      .eq("id", userId);
+
+    res.json({
+      mining_power: totalPower,
+      base_mining_power: basePower,
+      purchased_mining_power: purchasedPower,
+      bonus_mining_power: bonusPower,
+      daily_rate: dailyRate,
+    });
   } catch (err) {
     next(err);
   }

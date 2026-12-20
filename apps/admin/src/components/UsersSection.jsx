@@ -227,7 +227,8 @@ export default function UsersSection({ toast }) {
                   <dl className="adm-kv">
                     <dt>Telegram ID</dt><dd className="mono">{detail.user.telegram_id}</dd>
                     <dt>Registered</dt><dd>{fmtDate(detail.user.created_at)}</dd>
-                    <dt>NOVA / Power</dt><dd className="mono">{fmtNum(detail.user.nova, 0)} / {fmtNum(detail.user.mining_power, 0)}</dd>
+                    <dt>NOVA / Total Power</dt><dd className="mono">{fmtNum(detail.user.nova, 0)} / {fmtNum(detail.user.mining_power, 0)}</dd>
+                    <dt>Power Breakdown</dt><dd className="mono" style={{ fontSize: 12 }}>Base {fmtNum(detail.user.base_mining_power ?? detail.user.mining_power, 0)} · Shop {fmtNum(detail.user.purchased_mining_power ?? 0, 0)} · Bonus {fmtNum(detail.user.bonus_mining_power ?? 0, 0)}</dd>
                     <dt>Hashes / TON</dt><dd className="mono">{fmtNum(detail.user.hashes, 4)} / {fmtNum(detail.user.ton_balance, 6)} TON</dd>
                     <dt>Referrals</dt><dd>{detail.referrals.length} invited</dd>
                     <dt>Mining Sessions</dt><dd>{detail.sessions.length} recent</dd>

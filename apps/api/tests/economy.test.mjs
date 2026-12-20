@@ -1,12 +1,17 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 3098;
+const BOOTSTRAP_PORT = 3096;
 const BASE = `http://127.0.0.1:${PORT}`;
+const BOOTSTRAP_BASE = `http://127.0.0.1:${BOOTSTRAP_PORT}`;
+const TEST_AD_SECRET = "test-ad-postback-secret-0123456789";
+const TEST_BOOTSTRAP_SECRET = "test-owner-bootstrap-secret-987654";
 
 let serverProc;
 
@@ -20,10 +25,36 @@ function makeDevInitData({ id, username, first_name = "Test", last_name = "Miner
   return params.toString();
 }
 
-async function req(urlPath, { method = "GET", token, body, headers = {} } = {}) {
+function makeSignedInitData({ id, username, botToken, authDate = Math.floor(Date.now() / 1000) }) {
+  const entries = [
+    ["auth_date", String(authDate)],
+    ["query_id", "SIGNED_QUERY"],
+    ["user", JSON.stringify({ id, username, first_name: "Signed", last_name: "User" })],
+  ].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const dataCheckString = entries.map(([k, v]) => `${k}=${v}`).join("\n");
+  const secretKey = crypto.createHmac("sha256", "WebAppData").update(botToken).digest();
+  const hash = crypto.createHmac("sha256", secretKey).update(dataCheckString).digest("hex");
+  const params = new URLSearchParams(entries);
+  params.set("hash", hash);
+  return params.toString();
+}
+
+function crc32c(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i];
+    for (let j = 0; j < 8; j++) {
+      const mask = -(crc & 1);
+      crc = (crc >>> 1) ^ (0x82f63b78 & mask);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function reqAt(base, urlPath, { method = "GET", token, body, headers = {} } = {}) {
   const finalHeaders = { "Content-Type": "application/json", ...headers };
   if (token) finalHeaders.Authorization = `Bearer ${token}`;
-  const res = await fetch(`${BASE}${urlPath}`, {
+  const res = await fetch(`${base}${urlPath}`, {
     method,
     headers: finalHeaders,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -32,18 +63,22 @@ async function req(urlPath, { method = "GET", token, body, headers = {} } = {}) 
   return { status: res.status, headers: res.headers, body: json };
 }
 
-async function waitForHealth(timeoutMs = 10000) {
+function req(urlPath, opts) {
+  return reqAt(BASE, urlPath, opts);
+}
+
+async function waitForHealth(base = BASE, timeoutMs = 10000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
-      const res = await fetch(`${BASE}/health`);
+      const res = await fetch(`${base}/health`);
       if (res.ok) return;
     } catch {
       // retry
     }
     await new Promise((r) => setTimeout(r, 150));
   }
-  throw new Error("API server did not become healthy in time");
+  throw new Error(`API server at ${base} did not become healthy in time`);
 }
 
 describe("NEXMINE API & Owner Console integration tests", () => {
@@ -52,6 +87,7 @@ describe("NEXMINE API & Owner Console integration tests", () => {
   let userToken;
   let userId;
   let adminToken;
+  let ownerAdminId;
   let withdrawalId;
 
   before(async () => {
@@ -67,10 +103,12 @@ describe("NEXMINE API & Owner Console integration tests", () => {
         BOT_TOKEN: "",
         TON_WALLET_ADDRESS: "",
         ADMIN_SECRET: "",
+        ADMIN_BOOTSTRAP_SECRET: "",
+        AD_POSTBACK_SECRET: TEST_AD_SECRET,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    await waitForHealth();
+    await waitForHealth(BASE);
   });
 
   after(() => {
@@ -127,19 +165,21 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.ok(types.includes("referral_bonus"));
   });
 
-  it("enforces mining session lifecycle: start, duplicate 409, premature claim 425", async () => {
-    const start1 = await req("/mining/start", { method: "POST", token: userToken });
-    assert.equal(start1.status, 200);
-    assert.ok(start1.body.sessionId);
+  it("enforces mining session lifecycle including concurrent start race guard", async () => {
+    const [startA, startB] = await Promise.all([
+      req("/mining/start", { method: "POST", token: userToken }),
+      req("/mining/start", { method: "POST", token: userToken }),
+    ]);
+    assert.deepEqual([startA.status, startB.status].sort(), [200, 409]);
 
-    const start2 = await req("/mining/start", { method: "POST", token: userToken });
-    assert.equal(start2.status, 409);
+    const winner = startA.status === 200 ? startA : startB;
+    assert.ok(winner.body.sessionId);
 
     const earlyClaim = await req("/mining/claim", { method: "POST", token: userToken });
     assert.equal(earlyClaim.status, 425);
   });
 
-  it("enforces task duplicate guard, streak day check, and daily dice limit", async () => {
+  it("enforces task duplicate guard, streak day check, and concurrent daily dice limit", async () => {
     const tasksList = await req("/tasks", { token: userToken });
     assert.equal(tasksList.status, 200);
     assert.ok(tasksList.body.tasks.length > 0);
@@ -160,10 +200,16 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     const streakDup = await req(`/me/streak/${today}/claim`, { method: "POST", token: userToken });
     assert.equal(streakDup.status, 409);
 
-    const dice1 = await req("/games/dice/roll", { method: "POST", token: userToken });
-    assert.equal(dice1.status, 200);
-    const dice2 = await req("/games/dice/roll", { method: "POST", token: userToken });
-    assert.equal(dice2.status, 429);
+    // Concurrent dice rolls must grant strictly one reward (200) and reject rivals (429)
+    const diceResults = await Promise.all([
+      req("/games/dice/roll", { method: "POST", token: userToken }),
+      req("/games/dice/roll", { method: "POST", token: userToken }),
+      req("/games/dice/roll", { method: "POST", token: userToken }),
+    ]);
+    assert.deepEqual(
+      diceResults.map((r) => r.status).sort(),
+      [200, 429, 429]
+    );
   });
 
   it("does not auto-credit unverified shop purchases and rejects duplicate txHash replay", async () => {
@@ -218,10 +264,12 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.equal(noRefs.status, 403);
   });
 
-  it("secures owner admin console: first-run setup, blocks re-init, rejects user JWT, runs audited adjustments", async () => {
+  it("secures owner admin console: first-run setup, RBAC, owner protection, audited adjustments, concurrent refund guard", async () => {
     const statusBefore = await req("/api/admin/auth/status");
     assert.equal(statusBefore.status, 200);
     assert.equal(statusBefore.body.initialized, false);
+    assert.equal(statusBefore.body.bootstrapRequired, true);
+    assert.equal(statusBefore.body.bootstrapConfigured, false);
 
     // User JWT must NEVER access admin endpoints
     const userOnAdmin = await req("/api/admin/overview", { token: userToken });
@@ -238,10 +286,10 @@ describe("NEXMINE API & Owner Console integration tests", () => {
         body: { email: "owner@nexmine.test", displayName: "Rival Owner", password: "StrongPassword!9" },
       }),
     ]);
-    const setupCodes = [setupA.status, setupB.status].sort();
-    assert.deepEqual(setupCodes, [201, 409]);
+    assert.deepEqual([setupA.status, setupB.status].sort(), [201, 409]);
     const winner = setupA.status === 201 ? setupA : setupB;
     adminToken = winner.body.token;
+    ownerAdminId = winner.body.admin.id;
     assert.ok(adminToken);
 
     // Second setup attempt must be locked out
@@ -251,20 +299,48 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     });
     assert.equal(setupAgain.status, 409);
 
+    // Owner cannot deactivate their own account
+    const selfDisable = await req(`/api/admin/admins/${ownerAdminId}`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { active: false },
+    });
+    assert.equal(selfDisable.status, 400);
+
+    // Restricted moderator without "settings" permission cannot read GET /api/admin/settings
+    const createMod = await req("/api/admin/admins", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        email: "mod@nexmine.test",
+        displayName: "Limited Mod",
+        password: "ModPassword!1",
+        role: "moderator",
+        permissions: ["overview"],
+      },
+    });
+    assert.equal(createMod.status, 201);
+    const modLogin = await req("/api/admin/auth/login", {
+      method: "POST",
+      body: { email: "mod@nexmine.test", password: "ModPassword!1" },
+    });
+    assert.equal(modLogin.status, 200);
+    const modSettings = await req("/api/admin/settings", { token: modLogin.body.token });
+    assert.equal(modSettings.status, 403);
+
+    // Owner settings check exposes env status booleans without secret values
+    const ownerSettings = await req("/api/admin/settings", { token: adminToken });
+    assert.equal(ownerSettings.status, 200);
+    assert.equal(typeof ownerSettings.body.env, "object");
+    assert.equal(ownerSettings.body.env.adPostbackConfigured, true);
+    assert.ok(!JSON.stringify(ownerSettings.body).includes(TEST_AD_SECRET));
+
     // Wrong password rejected
     const badLogin = await req("/api/admin/auth/login", {
       method: "POST",
       body: { email: "owner@nexmine.test", password: "WrongPassword" },
     });
     assert.equal(badLogin.status, 401);
-
-    // Valid login succeeds
-    const goodLogin = await req("/api/admin/auth/login", {
-      method: "POST",
-      body: { email: "owner@nexmine.test", password: "StrongPassword!1" },
-    });
-    assert.equal(goodLogin.status, 200);
-    assert.ok(goodLogin.body.token);
 
     // Overview returns real counts
     const ov = await req("/api/admin/overview", { token: adminToken });
@@ -316,7 +392,7 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.equal(meRes.status, 200);
     assert.equal(meRes.body.config.swapHashToTonRate, 12.5);
 
-    // Submit withdrawal and reject it via admin to confirm atomic TON refund + ledger entry
+    // Submit withdrawal and fire TWO concurrent admin reject/refund requests — only one refund may apply
     const wReq = await req("/withdraw", {
       method: "POST",
       token: userToken,
@@ -326,12 +402,19 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     withdrawalId = wReq.body.withdrawalId;
     const afterDebitTon = wReq.body.newTonBalance;
 
-    const wReject = await req(`/api/admin/withdrawals/${withdrawalId}`, {
-      method: "PATCH",
-      token: adminToken,
-      body: { action: "reject", notes: "Test rejection refund" },
-    });
-    assert.equal(wReject.status, 200);
+    const [rejA, rejB] = await Promise.all([
+      req(`/api/admin/withdrawals/${withdrawalId}`, {
+        method: "PATCH",
+        token: adminToken,
+        body: { action: "reject", notes: "Test rejection refund A" },
+      }),
+      req(`/api/admin/withdrawals/${withdrawalId}`, {
+        method: "PATCH",
+        token: adminToken,
+        body: { action: "reject", notes: "Test rejection refund B" },
+      }),
+    ]);
+    assert.deepEqual([rejA.status, rejB.status].sort(), [200, 409]);
 
     const afterRefundMe = await req("/me", { token: userToken });
     assert.equal(afterRefundMe.status, 200);
@@ -357,7 +440,94 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.ok(actions.includes("user_status_suspended"));
   });
 
-  it("publishes in-app announcements cleanly when bot is unconfigured", async () => {
+  it("validates separated mining power math and preserves purchased power on base-tier updates", async () => {
+    const shared = await import("@novamine/shared");
+    const { MINING, SHOP } = shared;
+    const tier875 = SHOP.TIERS.find((t) => t.id === "tier_8_75m");
+    assert.ok(tier875);
+
+    const baseOnly = MINING.dailyTon({ basePower: 50_000, purchasedPower: 0 });
+    const withTier = MINING.dailyTon({ basePower: 50_000, purchasedPower: tier875.novaPower });
+    // Shop boost must match its advertised dailyTon (~0.04861), NOT 43.75 TON/day
+    const boostDelta = withTier - baseOnly;
+    assert.ok(Math.abs(boostDelta - tier875.dailyTon) < 0.002, `expected boost ~${tier875.dailyTon}, got ${boostDelta}`);
+    assert.ok(withTier < 0.5, `unexpected inflated dailyTon: ${withTier}`);
+
+    // Admin confirm pending purchase assigns purchased_mining_power separately
+    const pendingRes = await req("/api/admin/purchases?status=pending", { token: adminToken });
+    assert.equal(pendingRes.status, 200);
+    assert.ok(pendingRes.body.purchases.length >= 1);
+    const purchaseId = pendingRes.body.purchases[0].id;
+    const confirmRes = await req(`/api/admin/purchases/${purchaseId}`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { action: "confirm", notes: "Verified in unit test" },
+    });
+    assert.equal(confirmRes.status, 200);
+
+    const meAfterPurchase = await req("/me", { token: userToken });
+    const purchasedPower = Number(meAfterPurchase.body.user.purchased_mining_power);
+    assert.ok(purchasedPower > 0);
+
+    // Updating base mining power via PATCH /me/mining-power must NOT wipe purchased_mining_power
+    // and must ignore any untrusted client-supplied miningPower value.
+    const patchPow = await req("/me/mining-power", {
+      method: "PATCH",
+      token: userToken,
+      body: { miningPower: 999_999_999 },
+    });
+    assert.equal(patchPow.status, 200);
+    const meAfterPatch = await req("/me", { token: userToken });
+    const baseAfter = Number(meAfterPatch.body.user.base_mining_power);
+    const bonusAfter = Number(meAfterPatch.body.user.bonus_mining_power);
+    assert.equal(Number(meAfterPatch.body.user.purchased_mining_power), purchasedPower);
+    assert.equal(Number(meAfterPatch.body.user.mining_power), baseAfter + purchasedPower + bonusAfter);
+    assert.ok(Number(meAfterPatch.body.user.mining_power) < 999_999_999);
+  });
+
+  it("enforces concurrent slot spin safety without negative balance", async () => {
+    const before = await req("/me", { token: userToken });
+    const startNova = Number(before.body.user.nova);
+    assert.ok(startNova > 0);
+
+    const spins = await Promise.all([
+      req("/games/slots/spin", { method: "POST", token: userToken, body: { bet: 100 } }),
+      req("/games/slots/spin", { method: "POST", token: userToken, body: { bet: 100 } }),
+      req("/games/slots/spin", { method: "POST", token: userToken, body: { bet: 100 } }),
+    ]);
+    for (const s of spins) {
+      assert.ok([200, 400, 429].includes(s.status), `unexpected spin status ${s.status}`);
+    }
+    const after = await req("/me", { token: userToken });
+    assert.ok(Number(after.body.user.nova) >= 0);
+  });
+
+  it("enforces maintenance_mode across customer write routes", async () => {
+    const on = await req("/api/admin/settings", {
+      method: "PATCH",
+      token: adminToken,
+      body: { settings: { maintenance_mode: true, maintenance_message: "Scheduled test downtime" } },
+    });
+    assert.equal(on.status, 200);
+
+    const streakTry = await req(`/me/streak/${new Date().getUTCDate()}/claim`, { method: "POST", token: userToken });
+    assert.equal(streakTry.status, 503);
+    const shopTry = await req("/shop/buy", { method: "POST", token: userToken, body: { tierId: "tier_8_75m", txHash: "0xmaint_test_123456" } });
+    assert.equal(shopTry.status, 503);
+    const taskTry = await req("/tasks/any/claim", { method: "POST", token: userToken });
+    assert.equal(taskTry.status, 503);
+    const adTry = await req("/ads/session", { method: "POST", token: userToken, body: { placement: "reward_video" } });
+    assert.equal(adTry.status, 503);
+
+    const off = await req("/api/admin/settings", {
+      method: "PATCH",
+      token: adminToken,
+      body: { settings: { maintenance_mode: false } },
+    });
+    assert.equal(off.status, 200);
+  });
+
+  it("queues Telegram+in-app announcements asynchronously (202) when bot is unconfigured", async () => {
     const ann = await req("/api/admin/announcements", {
       method: "POST",
       token: adminToken,
@@ -370,11 +540,66 @@ describe("NEXMINE API & Owner Console integration tests", () => {
         sendNow: true,
       },
     });
-    assert.equal(ann.status, 200);
-    assert.equal(ann.body.delivery.sentCount, 0);
+    assert.equal(ann.status, 202);
+    assert.equal(ann.body.delivery.queued, true);
+    assert.equal(ann.body.delivery.botActive, false);
 
     const meRes = await req("/me", { token: userToken });
     assert.ok(meRes.body.announcements.some((a) => a.title === "Welcome to NEXMINE"));
+  });
+
+  it("protects /ads/postback with header-only secret and blocks replay & daily cap excess", async () => {
+    // Query-string secret must be rejected
+    const qsTry = await req(`/ads/postback?secret=${TEST_AD_SECRET}`, {
+      method: "POST",
+      body: { nonce: "nonexistent" },
+    });
+    assert.equal(qsTry.status, 401);
+
+    // Enable ad provider for test with dailyCap = 1
+    await req("/api/admin/settings", {
+      method: "PATCH",
+      token: adminToken,
+      body: { settings: { ads_enabled: true, ad_provider: "test_network", ad_reward_nova: 25, ad_daily_cap: 1 } },
+    });
+
+    const sess1 = await req("/ads/session", {
+      method: "POST",
+      token: userToken,
+      body: { placement: "reward_video" },
+    });
+    assert.equal(sess1.status, 200);
+    assert.ok(sess1.body.nonce);
+
+    const badSecret = await req("/ads/postback", {
+      method: "POST",
+      headers: { "x-ad-postback-secret": "wrong" },
+      body: { nonce: sess1.body.nonce },
+    });
+    assert.equal(badSecret.status, 401);
+
+    const okPost = await req("/ads/postback", {
+      method: "POST",
+      headers: { "x-ad-postback-secret": TEST_AD_SECRET },
+      body: { nonce: sess1.body.nonce },
+    });
+    assert.equal(okPost.status, 200);
+
+    // Replay same nonce must fail with 409
+    const replay = await req("/ads/postback", {
+      method: "POST",
+      headers: { "x-ad-postback-secret": TEST_AD_SECRET },
+      body: { nonce: sess1.body.nonce },
+    });
+    assert.equal(replay.status, 409);
+
+    // Daily cap enforced on next session
+    const sess2 = await req("/ads/session", {
+      method: "POST",
+      token: userToken,
+      body: { placement: "reward_video" },
+    });
+    assert.equal(sess2.status, 429);
   });
 
   it("reports dbPermissions in /health and isolates user records across accounts", async () => {
@@ -434,6 +659,209 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     const refList = await req("/referrals", { token: referrerToken });
     assert.equal(refList.status, 200);
     assert.equal(refList.body.qualified, 1);
+  });
+
+  it("enforces ADMIN_BOOTSTRAP_SECRET during first-run owner setup", async () => {
+    const entry = path.resolve(__dirname, "../dist/index.js");
+    const proc = spawn(process.execPath, [entry], {
+      env: {
+        ...process.env,
+        PORT: String(BOOTSTRAP_PORT),
+        NODE_ENV: "test",
+        ALLOW_DEV_AUTH: "true",
+        SUPABASE_URL: "",
+        SUPABASE_SERVICE_ROLE_KEY: "",
+        ADMIN_SECRET: "",
+        ADMIN_BOOTSTRAP_SECRET: TEST_BOOTSTRAP_SECRET,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await waitForHealth(BOOTSTRAP_BASE);
+      const st = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/status");
+      assert.equal(st.status, 200);
+      assert.equal(st.body.initialized, false);
+      assert.equal(st.body.bootstrapConfigured, true);
+
+      const noSecret = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
+        method: "POST",
+        body: { email: "o@nexmine.test", displayName: "Owner", password: "StrongPassword!1" },
+      });
+      assert.equal(noSecret.status, 403);
+
+      const badSecret = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
+        method: "POST",
+        body: { email: "o@nexmine.test", displayName: "Owner", password: "StrongPassword!1", bootstrapSecret: "wrong" },
+      });
+      assert.equal(badSecret.status, 403);
+
+      const okSetup = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
+        method: "POST",
+        body: {
+          email: "o@nexmine.test",
+          displayName: "Owner",
+          password: "StrongPassword!1",
+          bootstrapSecret: TEST_BOOTSTRAP_SECRET,
+        },
+      });
+      assert.equal(okSetup.status, 201);
+      assert.ok(okSetup.body.token);
+
+      const locked = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
+        method: "POST",
+        body: {
+          email: "o2@nexmine.test",
+          displayName: "Rival",
+          password: "StrongPassword!2",
+          bootstrapSecret: TEST_BOOTSTRAP_SECRET,
+        },
+      });
+      assert.equal(locked.status, 409);
+    } finally {
+      if (!proc.killed) proc.kill("SIGTERM");
+    }
+  });
+
+  it("verifies TON Center incoming payments strictly (rejects comment-only, bounced, wrong recipient, underpay; paginates)", async () => {
+    const { verifyTonIncomingPayment } = await import("../dist/services/tonVerify.js");
+    const wallet = "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ";
+    const sender = "UQBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const validHash = "a".repeat(64);
+    const bouncedHash = "b".repeat(64);
+    const underpayHash = "c".repeat(64);
+    const wrongDestHash = "d".repeat(64);
+
+    const mockTxPage1 = [
+      {
+        transaction_id: { hash: bouncedHash, lt: "100" },
+        aborted: true,
+        in_msg: { source: sender, destination: wallet, value: "2000000000", message: "order:1", bounced: true },
+      },
+      {
+        transaction_id: { hash: underpayHash, lt: "99" },
+        in_msg: { source: sender, destination: wallet, value: "500000000", message: "order:2" },
+      },
+      {
+        transaction_id: { hash: wrongDestHash, lt: "98" },
+        in_msg: { source: sender, destination: "UQCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", value: "2000000000", message: "order:3" },
+      },
+      ...Array.from({ length: 47 }, (_, i) => ({
+        transaction_id: { hash: String(i).padStart(64, "0"), lt: String(97 - i) },
+        in_msg: { source: sender, destination: wallet, value: "100000", message: `filler:${i}` },
+      })),
+    ];
+    const mockTxPage2 = [
+      {
+        transaction_id: { hash: validHash, lt: "10" },
+        in_msg: { source: sender, destination: wallet, value: "1500000000", msg_data: { text: Buffer.from("NEXMINE:u1:tier_1", "utf8").toString("base64") } },
+      },
+    ];
+
+    const fakeFetch = async (url) => {
+      const u = String(url);
+      const result = u.includes("&lt=51") ? mockTxPage2 : mockTxPage1;
+      return { ok: true, json: async () => ({ ok: true, result }) };
+    };
+
+    // Comment-only match with bogus hash MUST NOT verify
+    const commentOnly = await verifyTonIncomingPayment({
+      txHash: "bogus_client_supplied_hash_value",
+      expectedAmountTon: 1.0,
+      expectedComment: "NEXMINE:u1:tier_1",
+      walletAddressOverride: wallet,
+      fetchImpl: fakeFetch,
+    });
+    assert.notEqual(commentOnly.status, "verified");
+
+    const bounced = await verifyTonIncomingPayment({
+      txHash: bouncedHash,
+      expectedAmountTon: 1.0,
+      walletAddressOverride: wallet,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(bounced.status, "failed");
+
+    const underpaid = await verifyTonIncomingPayment({
+      txHash: underpayHash,
+      expectedAmountTon: 1.0,
+      walletAddressOverride: wallet,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(underpaid.status, "failed");
+
+    const wrongDest = await verifyTonIncomingPayment({
+      txHash: wrongDestHash,
+      expectedAmountTon: 1.0,
+      walletAddressOverride: wallet,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(wrongDest.status, "failed");
+
+    // Found on page 2 via cursor pagination
+    const valid = await verifyTonIncomingPayment({
+      txHash: validHash,
+      expectedAmountTon: 1.5,
+      expectedComment: "NEXMINE:u1:tier_1",
+      walletAddressOverride: wallet,
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(valid.status, "verified");
+    assert.equal(valid.canonicalTxHash, validHash);
+    assert.equal(valid.verifiedAmountTon, 1.5);
+  });
+
+  it("encodes valid single-cell TON BOC comment payload with magic header, opcode 0, and CRC32C LE", async () => {
+    const { buildTextCommentPayload } = await import("../../../apps/web/src/lib/ton.js");
+    const comment = "NEXMINE:test:tier_8_75m";
+    const b64 = buildTextCommentPayload(comment);
+    const bytes = Buffer.from(b64, "base64");
+
+    // Magic b5ee9c72
+    assert.equal(bytes.subarray(0, 4).toString("hex"), "b5ee9c72");
+    // CRC32C LE verification
+    const body = bytes.subarray(0, bytes.length - 4);
+    const expectedCrc = crc32c(body);
+    const actualCrc = bytes.readUInt32LE(bytes.length - 4);
+    assert.equal(actualCrc, expectedCrc);
+    // Contains opcode 0x00000000 followed by UTF-8 comment bytes
+    assert.ok(body.includes(Buffer.concat([Buffer.alloc(4), Buffer.from(comment, "utf8")])));
+  });
+
+  it("validates real Telegram HMAC initData signatures and rejects tampered/non-hex/expired payloads", async () => {
+    const { config } = await import("../dist/config.js");
+    const { validateInitData } = await import("../dist/auth/telegram.js");
+    const prevAllow = config.allowDevAuth;
+    const prevToken = config.bot.token;
+    const testBotToken = "123456:TEST_BOT_TOKEN_FOR_HMAC";
+
+    try {
+      config.allowDevAuth = false;
+      config.bot.token = testBotToken;
+
+      const good = makeSignedInitData({ id: 424242, username: "real_tg", botToken: testBotToken });
+      const parsed = validateInitData(good);
+      assert.equal(parsed.user.id, 424242);
+
+      // Tampered hash rejected with 401
+      const tampered = good.replace(/hash=[a-f0-9]+/, `hash=${"0".repeat(64)}`);
+      assert.throws(() => validateInitData(tampered), (err) => err.status === 401);
+
+      // Non-hex same-length hash rejected cleanly with 401 (no RangeError)
+      const nonHex = good.replace(/hash=[a-f0-9]+/, `hash=${"z".repeat(64)}`);
+      assert.throws(() => validateInitData(nonHex), (err) => err.status === 401);
+
+      // Expired auth_date rejected with 401
+      const expired = makeSignedInitData({
+        id: 424242,
+        username: "real_tg",
+        botToken: testBotToken,
+        authDate: Math.floor(Date.now() / 1000) - 90_000,
+      });
+      assert.throws(() => validateInitData(expired), (err) => err.status === 401);
+    } finally {
+      config.allowDevAuth = prevAllow;
+      config.bot.token = prevToken;
+    }
   });
 
   it("fails fast in production when Supabase credentials are missing, placeholders, or publishable keys", async () => {

@@ -14,22 +14,30 @@ referralsRouter.get("/", requireAuth, async (req, res, next) => {
 
     const { data: rows, error } = await supabaseAdmin
       .from("referrals")
-      .select("id, status, active_days_this_month, nova_earned, ton_earned, created_at, referred:referred_id ( id, username, first_name, photo_url )")
+      .select("id, status, active_days_this_month, nova_earned, ton_earned, flagged_abuse, created_at, referred:referred_id ( id, username, first_name, photo_url )")
       .eq("referrer_id", userId)
       .order("created_at", { ascending: false });
     if (error) throw error;
 
     const list = rows ?? [];
+    const totalTonEarned = list.reduce((s: number, r: any) => s + Number(r.ton_earned ?? 0), 0);
+    const totalNovaEarned = list.reduce((s: number, r: any) => s + Number(r.nova_earned ?? 0), 0);
+
     res.json({
       total: list.length,
-      qualified: list.filter((r: any) => r.status === "active").length,
-      pending: list.filter((r: any) => r.status === "pending").length,
+      qualified: list.filter((r: any) => r.status === "active" && !r.flagged_abuse).length,
+      pending: list.filter((r: any) => r.status === "pending" || r.flagged_abuse).length,
+      totalTonEarned: +totalTonEarned.toFixed(6),
+      totalNovaEarned,
       requiredForWithdraw: Number(cfg.withdraw_required_refs ?? WITHDRAW.REQUIRED_ACTIVE_REFERRALS),
       activeDaysRequired: Number(cfg.referral_active_days_required ?? WITHDRAW.ACTIVE_MIN_DAYS_MINED_THIS_MONTH),
       referralTonBonus: Number(cfg.referral_ton ?? 0.005),
       referralNovaBonus: Number(cfg.referral_nova ?? 0),
       milestones: REFERRAL_MILESTONES,
-      list,
+      list: list.map(({ flagged_abuse, ...rest }: any) => ({
+        ...rest,
+        status: flagged_abuse ? "pending" : rest.status,
+      })),
     });
   } catch (err) {
     next(err);
@@ -38,6 +46,11 @@ referralsRouter.get("/", requireAuth, async (req, res, next) => {
 
 referralsRouter.post("/milestones/:count/claim", requireAuth, async (req, res, next) => {
   try {
+    const cfg = await getPlatformConfig();
+    if (cfg.maintenance_mode) {
+      return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+    }
+
     const userId = (req as any).auth!.sub;
     const count = Number(req.params.count);
     const milestone = REFERRAL_MILESTONES.find((m) => m.count === count);
@@ -45,12 +58,13 @@ referralsRouter.post("/milestones/:count/claim", requireAuth, async (req, res, n
 
     const { data: refs, error: refsErr } = await supabaseAdmin
       .from("referrals")
-      .select("id")
+      .select("id, flagged_abuse")
       .eq("referrer_id", userId)
       .eq("status", "active");
     if (refsErr) throw refsErr;
-    if ((refs?.length ?? 0) < count) {
-      return res.status(400).json({ error: `Need ${count} active referrals to claim this milestone.` });
+    const validCount = (refs ?? []).filter((r: any) => !r.flagged_abuse).length;
+    if (validCount < count) {
+      return res.status(400).json({ error: `Need ${count} valid active referrals to claim this milestone.` });
     }
 
     const { error: claimErr } = await supabaseAdmin

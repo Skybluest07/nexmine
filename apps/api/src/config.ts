@@ -125,13 +125,18 @@ export const config = {
   },
 
   admin: {
-    envSecret: optional("ADMIN_SECRET"),
+    envSecret: optional("ADMIN_SECRET").trim(),
+    bootstrapSecret: optional("ADMIN_BOOTSTRAP_SECRET").trim(),
+  },
+
+  ads: {
+    postbackSecret: optional("AD_POSTBACK_SECRET").trim(),
   },
 
   ton: {
-    walletAddress: optional("TON_WALLET_ADDRESS"),
-    toncenterApiUrl: optional("TONCENTER_API_URL", "https://toncenter.com/api/v2"),
-    toncenterApiKey: optional("TONCENTER_API_KEY"),
+    walletAddress: optional("TON_WALLET_ADDRESS").trim(),
+    toncenterApiUrl: optional("TONCENTER_API_URL", "https://toncenter.com/api/v2").trim(),
+    toncenterApiKey: optional("TONCENTER_API_KEY").trim(),
   },
 
   jwtExpiresInSec: Number(process.env.JWT_EXPIRES_IN ?? 60 * 60 * 24 * 7),

@@ -50,6 +50,8 @@ export const adminApi = {
     const q = new URLSearchParams();
     if (params.q) q.set("q", params.q);
     if (params.status) q.set("status", params.status);
+    if (params.limit) q.set("limit", String(params.limit));
+    if (params.offset) q.set("offset", String(params.offset));
     const qs = q.toString();
     return req(`/users${qs ? `?${qs}` : ""}`);
   },
@@ -63,6 +65,7 @@ export const adminApi = {
 
   mining: () => req("/mining"),
   referrals: () => req("/referrals"),
+  recalculateReferrals: () => req("/referrals/recalculate", { method: "POST" }),
   flagReferral: (id, flagged) =>
     req(`/referrals/${encodeURIComponent(id)}/flag`, { method: "PATCH", body: { flagged } }),
 
@@ -92,4 +95,5 @@ export const adminApi = {
 
   settings: () => req("/settings"),
   saveSettings: (settings) => req("/settings", { method: "PATCH", body: { settings } }),
+  syncWebhook: () => req("/telegram/sync-webhook", { method: "POST" }),
 };

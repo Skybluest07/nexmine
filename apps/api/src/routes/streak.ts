@@ -2,6 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { STREAK_SCHEDULE } from "@novamine/shared";
+import { getPlatformConfig } from "../services/configService.js";
 import { recordLedger } from "../services/ledger.js";
 
 export const streakRouter = Router();
@@ -47,6 +48,11 @@ streakRouter.get("/", requireAuth, async (req: any, res: any, next: any) => {
 
 streakRouter.post("/:day/claim", requireAuth, async (req: any, res: any, next: any) => {
   try {
+    const cfg = await getPlatformConfig();
+    if (cfg.maintenance_mode) {
+      return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+    }
+
     const userId = req.auth!.sub;
     const day = Number(req.params.day);
     const monthKey = currentMonthKey();
@@ -59,37 +65,23 @@ streakRouter.post("/:day/claim", requireAuth, async (req: any, res: any, next: a
     const schedule = STREAK_SCHEDULE.find((s) => s.day === day);
     if (!schedule) return res.status(400).json({ error: "Invalid day" });
 
-    const { error: insErr } = await supabaseAdmin.from("streak_claims").insert({
-      user_id: userId,
-      month: monthKey,
-      day,
-      nova_award: schedule.nova,
-      ton_award: schedule.ton,
+    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc("atomic_claim_streak", {
+      p_user_id: userId,
+      p_month: monthKey,
+      p_day: day,
+      p_nova_award: schedule.nova,
+      p_ton_award: schedule.ton,
     });
-    if (insErr) {
-      if (insErr.code === "23505") {
+
+    if (rpcErr || !rpcRes || !rpcRes[0]) {
+      if (rpcErr?.code === "23505" || /already claimed/i.test(String(rpcErr?.message ?? ""))) {
         return res.status(409).json({ error: "Already claimed today" });
       }
-      throw insErr;
+      throw rpcErr ?? new Error("Failed to claim streak reward");
     }
 
-    const { data: user, error: userErr } = await supabaseAdmin
-      .from("users")
-      .select("nova, ton_balance")
-      .eq("id", userId)
-      .single();
-    if (userErr) throw userErr;
-
-    const newNova = Number(user?.nova ?? 0) + schedule.nova;
-    const newTon = +(Number(user?.ton_balance ?? 0) + schedule.ton).toFixed(9);
-    const updates: any = {};
-    if (schedule.nova > 0) updates.nova = newNova;
-    if (schedule.ton > 0) updates.ton_balance = newTon;
-
-    if (Object.keys(updates).length > 0) {
-      const { error: updErr } = await supabaseAdmin.from("users").update(updates).eq("id", userId);
-      if (updErr) throw updErr;
-    }
+    const newNova = Number(rpcRes[0].new_nova);
+    const newTon = Number(rpcRes[0].new_ton);
 
     if (schedule.nova > 0) {
       await recordLedger({

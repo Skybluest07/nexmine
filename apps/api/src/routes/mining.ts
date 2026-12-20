@@ -48,7 +48,13 @@ miningRouter.post("/start", requireAuth, async (req, res, next) => {
       })
       .select("id, started_at, claim_ready_at")
       .single();
-    if (error) throw error;
+
+    if (error) {
+      if (error.code === "23505") {
+        return res.status(409).json({ error: "Mining session already active" });
+      }
+      throw error;
+    }
 
     res.json({
       sessionId: inserted.id,
@@ -91,63 +97,64 @@ miningRouter.post("/claim", requireAuth, async (req, res, next) => {
 
     const { data: user } = await supabaseAdmin
       .from("users")
-      .select("mining_power, hashes, ton_balance, nova, username, first_name")
+      .select("mining_power, base_mining_power, purchased_mining_power, bonus_mining_power, hashes, ton_balance, nova, username, first_name")
       .eq("id", userId)
       .single();
     if (!user) return res.status(404).json({ error: "User not found" });
 
     const multiplier = Number(cfg.mining_base_rate_multiplier ?? 1);
+    const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
     const novaPerClaim = Math.max(0, Number(cfg.mining_nova_per_claim ?? MINING.NOVA_PER_CLAIM));
-    const power = Number(user.mining_power ?? MINING.DEFAULT_POWER);
-    const hashesEarned = MINING.hashesPerSession(power, multiplier);
 
-    // Mark session claimed first (with claimed_at IS NULL guard to prevent double claims)
-    const { data: claimedRows, error: claimErr } = await supabaseAdmin
-      .from("mining_sessions")
-      .update({ claimed_at: new Date().toISOString(), hashes_earned: hashesEarned })
-      .eq("id", session.id)
-      .is("claimed_at", null)
-      .select("id");
+    const basePower = Number(user.base_mining_power ?? miningPowerFromNova(user.nova));
+    const purchasedPower = Number(user.purchased_mining_power ?? 0);
+    const bonusPower = Number(user.bonus_mining_power ?? 0);
 
-    if (claimErr) throw claimErr;
-    if (!claimedRows || (Array.isArray(claimedRows) && claimedRows.length === 0)) {
-      return res.status(409).json({ error: "Session already claimed" });
+    const hashesEarned = MINING.hashesPerSession(
+      { basePower, purchasedPower, bonusPower },
+      multiplier,
+      swapRate
+    );
+    const nextBasePower = Math.max(basePower, miningPowerFromNova(Number(user.nova ?? 0) + novaPerClaim));
+    const dailyRate = MINING.dailyTon(
+      { basePower: nextBasePower, purchasedPower, bonusPower },
+      swapRate,
+      multiplier
+    );
+
+    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc("atomic_claim_mining_session", {
+      p_session_id: session.id,
+      p_user_id: userId,
+      p_hashes_earned: hashesEarned,
+      p_nova_earned: novaPerClaim,
+      p_base_power: nextBasePower,
+      p_daily_rate: dailyRate,
+    });
+
+    if (rpcErr || !rpcRes || !rpcRes[0]) {
+      return res.status(409).json({ error: rpcErr?.message ?? "Session already claimed" });
     }
 
-    const nextHashes = +(Number(user.hashes ?? 0) + hashesEarned).toFixed(8);
-    const nextNova = Number(user.nova ?? 0) + novaPerClaim;
-    const nextPower = Math.max(power, miningPowerFromNova(nextNova));
-
-    const { data: updated, error: upErr } = await supabaseAdmin
-      .from("users")
-      .update({
-        hashes: nextHashes,
-        nova: nextNova,
-        mining_power: nextPower,
-      })
-      .eq("id", userId)
-      .select("hashes, ton_balance, nova, mining_power")
-      .single();
-    if (upErr) throw upErr;
+    const claimed = rpcRes[0];
 
     await Promise.all([
       recordLedger({
         userId,
         asset: "HASHES",
         amount: hashesEarned,
-        balanceAfter: updated.hashes,
+        balanceAfter: Number(claimed.new_hashes),
         txType: "mining_claim",
         referenceType: "mining_session",
         referenceId: session.id,
         idempotencyKey: `mining_hash:${session.id}`,
-        description: `Mining claim (${power} power)`,
+        description: `Mining claim (${Number(claimed.new_mining_power)} total power)`,
       }),
       novaPerClaim > 0
         ? recordLedger({
             userId,
             asset: "NOVA",
             amount: novaPerClaim,
-            balanceAfter: updated.nova,
+            balanceAfter: Number(claimed.new_nova),
             txType: "mining_claim",
             referenceType: "mining_session",
             referenceId: session.id,
@@ -166,10 +173,14 @@ miningRouter.post("/claim", requireAuth, async (req, res, next) => {
       sessionId: session.id,
       hashesEarned,
       novaEarned: novaPerClaim,
-      hashes: updated.hashes,
-      tonBalance: updated.ton_balance,
-      nova: updated.nova,
-      miningPower: updated.mining_power,
+      hashes: Number(claimed.new_hashes),
+      tonBalance: Number(claimed.new_ton),
+      nova: Number(claimed.new_nova),
+      miningPower: Number(claimed.new_mining_power),
+      baseMiningPower: Number(claimed.new_base_power),
+      purchasedMiningPower: Number(claimed.new_purchased_power),
+      bonusMiningPower: Number(claimed.new_bonus_power),
+      dailyRate,
     };
     await storeIdempotency(idemKey, userId, "mining_claim", 200, body);
     res.json(body);

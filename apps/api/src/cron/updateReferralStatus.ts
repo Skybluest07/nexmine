@@ -37,7 +37,7 @@ export async function updateReferralStatus(): Promise<{
     // 1. Fetch all referrals via server-side privileged client
     const { data: referrals, error: refErr } = await supabaseAdmin
       .from("referrals")
-      .select("id, referred_id, status, active_days_this_month, month_key");
+      .select("id, referred_id, status, active_days_this_month, month_key, flagged_abuse");
 
     if (refErr) throw refErr;
     if (!referrals || referrals.length === 0) {
@@ -63,11 +63,12 @@ export async function updateReferralStatus(): Promise<{
       }
     }
 
-    // 3. Update each referral row only when status, count, or month changed
+    // 3. Update each referral row only when status, count, or month changed.
+    // Abuse-flagged referrals are NEVER promoted to "active".
     let updated = 0;
     for (const ref of referrals) {
       const activeDays = claimCount[ref.referred_id] ?? 0;
-      const newStatus = activeDays >= requiredActiveDays ? "active" : "pending";
+      const newStatus = !ref.flagged_abuse && activeDays >= requiredActiveDays ? "active" : "pending";
 
       const changed =
         ref.active_days_this_month !== activeDays ||

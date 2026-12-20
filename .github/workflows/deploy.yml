@@ -43,6 +43,18 @@ jobs:
       - name: Run integration tests
         run: npm test
 
+      - name: Validate tonconnect-manifest.json
+        run: |
+          node -e '
+            const fs = require("fs");
+            const m = JSON.parse(fs.readFileSync("apps/web/public/tonconnect-manifest.json", "utf8"));
+            if (!m.url || !m.url.startsWith("https://")) throw new Error("manifest url must be https://");
+            if (!m.iconUrl || !m.iconUrl.startsWith("https://")) throw new Error("manifest iconUrl must be https://");
+            if (!m.name) throw new Error("manifest name missing");
+            if (JSON.stringify(m).includes("app.nexmine.com")) throw new Error("manifest still references dead app.nexmine.com");
+            console.log("tonconnect-manifest.json validated:", m.url);
+          '
+
   detect-changes:
     name: 2. Detect Changed Services
     runs-on: ubuntu-latest
@@ -342,8 +354,8 @@ jobs:
             LABEL="$1"
             URL="$2"
             if [ -z "$URL" ]; then
-              echo "$LABEL: skipped (URL secret not set)"
-              return 0
+              echo "::error::$LABEL check failed: required URL secret is not set"
+              exit 1
             fi
             CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$URL")
             echo "$LABEL ($URL): HTTP $CODE"
@@ -366,4 +378,12 @@ jobs:
           check_url "API /api/admin/auth/status" "${PUBLIC_API_URL%/}/api/admin/auth/status"
           check_url "Customer Mini App" "$PUBLIC_APP_URL"
           check_url "Owner Admin Console" "$ADMIN_APP_URL"
+          MANIFEST_URL="${PUBLIC_APP_URL%/}/tonconnect-manifest.json"
+          MANIFEST_JSON=$(curl -sS -L --max-time 15 "$MANIFEST_URL")
+          node -e '
+            const m = JSON.parse(process.argv[1]);
+            if (!m.url || !m.url.startsWith("https://")) throw new Error("Deployed manifest url invalid");
+            if (JSON.stringify(m).includes("app.nexmine.com")) throw new Error("Deployed manifest still references app.nexmine.com");
+            console.log("Verified deployed tonconnect-manifest.json:", m.url);
+          ' "$MANIFEST_JSON"
           echo "All configured NEXMINE endpoints passed post-deploy checks."

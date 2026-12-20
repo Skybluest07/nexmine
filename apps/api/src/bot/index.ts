@@ -6,7 +6,7 @@ import type { Express } from "express";
 import { config } from "../config.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { getPlatformConfig } from "../services/configService.js";
-import { recordLedger } from "../services/ledger.js";
+import { registerOrSyncTelegramUser } from "../services/userRegistration.js";
 
 let botInstance: Bot | null = null;
 let webhookMounted = false;
@@ -83,104 +83,7 @@ function getMiniAppUrl(botUsername: string, startParam?: string | null) {
 async function ensureTelegramUserRegistered(from: any, startParam: string | null) {
   if (!from?.id) return;
   try {
-    const { data: existing } = await supabaseAdmin
-      .from("users")
-      .select("id")
-      .eq("telegram_id", from.id)
-      .maybeSingle();
-
-    if (existing) {
-      await supabaseAdmin
-        .from("users")
-        .update({
-          username: from.username ?? null,
-          first_name: from.first_name ?? null,
-          last_name: from.last_name ?? null,
-          last_seen_at: new Date().toISOString(),
-        })
-        .eq("id", existing.id);
-      return;
-    }
-
-    const cfg = await getPlatformConfig();
-    const welcomeTon = Number(cfg.welcome_ton ?? 1.5);
-    const referralTon = Number(cfg.referral_ton ?? 0.005);
-
-    let referrerId: string | null = null;
-    const match = startParam ? /^ref_(\d{1,15})$/.exec(startParam) : null;
-    const refTgId = match ? Number(match[1]) : null;
-    if (refTgId && refTgId !== from.id) {
-      const { data: refUser } = await supabaseAdmin
-        .from("users")
-        .select("id")
-        .eq("telegram_id", refTgId)
-        .maybeSingle();
-      referrerId = refUser?.id ?? null;
-    }
-
-    const { data: inserted } = await supabaseAdmin
-      .from("users")
-      .insert({
-        telegram_id: from.id,
-        username: from.username ?? null,
-        first_name: from.first_name ?? null,
-        last_name: from.last_name ?? null,
-        language_code: from.language_code ?? null,
-        is_premium: !!from.is_premium,
-        referrer_id: referrerId,
-        ton_balance: welcomeTon,
-        gift_claimed: false,
-        status: "active",
-      })
-      .select("id")
-      .maybeSingle();
-
-    if (inserted?.id) {
-      await recordLedger({
-        userId: inserted.id,
-        asset: "TON",
-        amount: welcomeTon,
-        balanceAfter: welcomeTon,
-        txType: "welcome_bonus",
-        description: "Welcome bonus on Telegram bot signup",
-        idempotencyKey: `welcome:${inserted.id}`,
-      });
-
-      if (referrerId) {
-        const now = new Date();
-        const monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-        const { error: refInsErr } = await supabaseAdmin
-          .from("referrals")
-          .insert({
-            referrer_id: referrerId,
-            referred_id: inserted.id,
-            status: "pending",
-            month_key: monthKey,
-            ton_earned: referralTon,
-          });
-        if (!refInsErr && referralTon > 0) {
-          const { data: nextTonData, error: tonRpcErr } = await supabaseAdmin.rpc("atomic_credit_user_ton", {
-            p_user_id: referrerId,
-            p_amount: referralTon,
-          });
-          if (!tonRpcErr) {
-            await recordLedger({
-              userId: referrerId,
-              asset: "TON",
-              amount: referralTon,
-              balanceAfter: nextTonData != null ? Number(nextTonData) : null,
-              txType: "referral_bonus",
-              referenceType: "user",
-              referenceId: inserted.id,
-              description: "Referral signup bonus",
-              idempotencyKey: `ref_signup_ton:${referrerId}:${inserted.id}`,
-            });
-          } else {
-            console.error("[bot] atomic_credit_user_ton failed:", tonRpcErr.message);
-          }
-        }
-      }
-    }
+    await registerOrSyncTelegramUser(from, startParam, "bot");
   } catch (err: any) {
     console.error("[bot] user init error:", err?.message ?? err);
   }
@@ -356,6 +259,20 @@ export async function startBot(app: Express) {
         console.log(`[bot] webhook verified at ${result.url} (secret=${result.secretEnforced}, pending=${result.pendingUpdates})`);
       } else {
         console.error(`[bot] webhook verification issue: ${result.reason}`);
+      }
+      const webAppDirectUrl = config.publicAppUrl.replace(/\/$/, "");
+      if (/^https:\/\//i.test(webAppDirectUrl)) {
+        try {
+          await bot.api.setChatMenuButton({
+            menu_button: {
+              type: "web_app",
+              text: "Open NEXMINE",
+              web_app: { url: webAppDirectUrl },
+            },
+          });
+        } catch (menuErr: any) {
+          console.warn("[bot] setChatMenuButton skipped:", menuErr?.message ?? menuErr);
+        }
       }
     } catch (err: any) {
       const code = err?.error_code ?? err?.status ?? "unknown";

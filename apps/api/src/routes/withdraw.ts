@@ -42,17 +42,20 @@ withdrawRouter.post("/", requireAuth, async (req, res, next) => {
       return res.status(400).json({ error: `Minimum withdrawal is ${minWithdraw} TON` });
     }
 
-    const { count: qualified } = await supabaseAdmin
+    const { data: activeRefs, error: refsErr } = await supabaseAdmin
       .from("referrals")
-      .select("id", { count: "exact", head: true })
+      .select("id, flagged_abuse")
       .eq("referrer_id", userId)
       .eq("status", "active");
+    if (refsErr) throw refsErr;
 
-    if ((qualified ?? 0) < requiredRefs) {
+    const qualified = (activeRefs ?? []).filter((r: any) => !r.flagged_abuse).length;
+
+    if (qualified < requiredRefs) {
       return res.status(403).json({
         error: `You need ${requiredRefs} active referrals to withdraw.`,
         required: requiredRefs,
-        current: qualified ?? 0,
+        current: qualified,
       });
     }
 

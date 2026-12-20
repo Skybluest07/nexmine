@@ -158,7 +158,7 @@ export function MiningSection({ toast }) {
                     <div className="subtle" style={{ fontSize: 12 }}>@{s.user?.username || s.user_id.slice(0, 8)}</div>
                   </td>
                   <td className="muted">{fmtDate(s.started_at)}</td>
-                  <td className="muted">{fmtDate(s.ends_at)}</td>
+                  <td className="muted">{fmtDate(s.claim_ready_at)}</td>
                   <td>
                     <span className={s.claimed_at ? "adm-state adm-state-ok" : "adm-state adm-state-gold"}>
                       {s.claimed_at ? "claimed" : "active"}
@@ -221,6 +221,19 @@ export function ReferralsSection({ toast }) {
     }
   }
 
+  async function recalculate() {
+    setBusy(true);
+    try {
+      const res = await adminApi.recalculateReferrals();
+      toast(`Recalculated referrals (${res.promoted ?? 0} promoted).`, "ok");
+      load();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div className="adm-form-stack">
       {form && (
@@ -246,6 +259,7 @@ export function ReferralsSection({ toast }) {
           </div>
           <div className="adm-row">
             <button type="submit" className="adm-btn adm-btn-primary" disabled={busy}>Save Referral Rules</button>
+            <button type="button" className="adm-btn" disabled={busy} onClick={recalculate}>Recalculate Now</button>
             <button type="button" className="adm-btn" onClick={load}><IconRefresh /> Refresh</button>
           </div>
         </form>
@@ -516,8 +530,14 @@ export function PaymentsSection({ toast }) {
                       <span className={statusCls(p.verification_status || "unconfigured")}>
                         {p.verification_status || "unconfigured"}
                       </span>
+                      {p.verification_note && (
+                        <div className="subtle" style={{ fontSize: 11, marginTop: 4, maxWidth: 220 }}>{p.verification_note}</div>
+                      )}
                     </td>
-                    <td className="mono muted" style={{ fontSize: 11 }}>{p.tx_hash ? `${p.tx_hash.slice(0, 14)}...` : "—"}</td>
+                    <td className="mono muted" style={{ fontSize: 11 }}>
+                      <div>{p.chain_tx_hash ? `chain: ${p.chain_tx_hash.slice(0, 14)}...` : p.tx_hash ? `${p.tx_hash.slice(0, 14)}...` : "—"}</div>
+                      {p.sender_address && <div className="subtle" style={{ marginTop: 2 }}>from: {p.sender_address.slice(0, 12)}...</div>}
+                    </td>
                     <td>
                       <div className="adm-row" style={{ gap: 6, flexWrap: "nowrap" }}>
                         {p.tx_hash && (
@@ -643,7 +663,7 @@ export function ShopSection({ toast }) {
 export function RewardsSection({ toast }) {
   const [tasks, setTasks] = useState([]);
   const [settings, setSettings] = useState(null);
-  const [draft, setDraft] = useState({ id: "", label: "", description: "", reward: 500, action: "Open", url: "", category: "community", active: true });
+  const [draft, setDraft] = useState({ id: "", label: "", description: "", reward: 500, action: "Open", url: "", category: "community", verify_chat_id: "", active: true });
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -681,9 +701,9 @@ export function RewardsSection({ toast }) {
     if (!draft.label.trim()) return;
     setBusy(true);
     try {
-      await adminApi.saveTask({ ...draft, reward: Number(draft.reward) });
+      await adminApi.saveTask({ ...draft, reward: Number(draft.reward), verify_chat_id: draft.verify_chat_id?.trim() || null });
       toast("Task saved.", "ok");
-      setDraft({ id: "", label: "", description: "", reward: 500, action: "Open", url: "", category: "community", active: true });
+      setDraft({ id: "", label: "", description: "", reward: 500, action: "Open", url: "", category: "community", verify_chat_id: "", active: true });
       load();
     } catch (err) {
       toast(err.message, "err");
@@ -744,6 +764,10 @@ export function RewardsSection({ toast }) {
             <label className="adm-label">Destination URL (optional)</label>
             <input className="adm-input" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} placeholder="https://t.me/GetNexMineBot" />
           </div>
+          <div className="adm-field">
+            <label className="adm-label">Telegram verify chat ID (optional)</label>
+            <input className="adm-input mono" value={draft.verify_chat_id} onChange={(e) => setDraft({ ...draft, verify_chat_id: e.target.value })} placeholder="@channel or -100..." />
+          </div>
         </div>
         <div className="adm-row" style={{ justifyContent: "space-between" }}>
           <label className="adm-toggle">
@@ -752,7 +776,7 @@ export function RewardsSection({ toast }) {
           </label>
           <div className="adm-row">
             {draft.id && (
-              <button type="button" className="adm-btn" onClick={() => setDraft({ id: "", label: "", description: "", reward: 500, action: "Open", url: "", category: "community", active: true })}>
+              <button type="button" className="adm-btn" onClick={() => setDraft({ id: "", label: "", description: "", reward: 500, action: "Open", url: "", category: "community", verify_chat_id: "", active: true })}>
                 Cancel Edit
               </button>
             )}
@@ -780,7 +804,7 @@ export function RewardsSection({ toast }) {
                     <button
                       type="button"
                       className="adm-btn adm-btn-sm"
-                      onClick={() => setDraft({ id: t.id, label: t.label, description: t.description || "", reward: t.reward, action: t.action || "Open", url: t.url || "", category: t.category || "community", active: t.active !== false })}
+                      onClick={() => setDraft({ id: t.id, label: t.label, description: t.description || "", reward: t.reward, action: t.action || "Open", url: t.url || "", category: t.category || "community", verify_chat_id: t.verify_chat_id || "", active: t.active !== false })}
                     >
                       Edit
                     </button>

@@ -2,7 +2,8 @@ import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
-import { SHOP } from "@novamine/shared";
+import { MINING, SHOP, miningPowerFromNova } from "@novamine/shared";
+import { getPlatformConfig } from "../services/configService.js";
 import { verifyTonIncomingPayment } from "../services/tonVerify.js";
 import { recordActivity, recordLedger } from "../services/ledger.js";
 import { config } from "../config.js";
@@ -51,6 +52,11 @@ const BuyBody = z.object({
 
 shopRouter.post("/buy", requireAuth, async (req, res, next) => {
   try {
+    const cfg = await getPlatformConfig();
+    if (cfg.maintenance_mode) {
+      return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+    }
+
     const { tierId, txHash } = BuyBody.parse(req.body);
     const userId = (req as any).auth!.sub;
 
@@ -75,7 +81,7 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
     }
     if (!tier) return res.status(404).json({ error: "Unknown or inactive tier" });
 
-    // Prevent replay / duplicate crediting
+    // Prevent replay / duplicate crediting on submitted txHash
     const { data: existingTx } = await supabaseAdmin
       .from("shop_purchases")
       .select("id, status, verification_status")
@@ -89,16 +95,34 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
       });
     }
 
-    // Attempt real server-side verification via TON Center v2 API
+    // Strict server-side verification via TON Center v2 API
     const verification = await verifyTonIncomingPayment({
       txHash,
       expectedAmountTon: tier.priceTon,
       expectedComment: `nexmine:${tier.id}:${userId}`,
     });
 
-    const isAutoVerified = verification.status === "verified";
-    const initialStatus = isAutoVerified ? "confirmed" : verification.status === "failed" ? "rejected" : "pending";
+    // Block replay using canonical on-chain tx hash even if client sent a different string format
+    if (verification.canonicalTxHash) {
+      const { data: existingChain } = await supabaseAdmin
+        .from("shop_purchases")
+        .select("id, status")
+        .eq("chain_tx_hash", verification.canonicalTxHash)
+        .maybeSingle();
+      if (existingChain) {
+        return res.status(409).json({
+          error: "This on-chain payment has already been redeemed.",
+          purchaseId: existingChain.id,
+          status: existingChain.status,
+        });
+      }
+    }
 
+    const isAutoVerified = verification.status === "verified";
+    const initialStatus = verification.status === "failed" ? "rejected" : "pending";
+
+    // Always insert as "pending" (or "rejected") first, then atomically transition pending -> confirmed
+    // via RPC so duplicate concurrent calls can NEVER double-credit!
     const { data: purchase, error } = await supabaseAdmin
       .from("shop_purchases")
       .insert({
@@ -107,13 +131,13 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
         nova_granted: tier.novaPower,
         ton_paid: tier.priceTon,
         tx_hash: txHash,
+        chain_tx_hash: verification.canonicalTxHash ?? null,
         status: initialStatus,
         verification_status: verification.status,
         sender_address: verification.senderAddress ?? null,
         destination_address: verification.destinationAddress || null,
         verified_amount_ton: verification.verifiedAmountTon ?? null,
         verified_at: isAutoVerified ? new Date().toISOString() : null,
-        confirmed_at: isAutoVerified ? new Date().toISOString() : null,
         verification_note: verification.note,
       })
       .select("id, status, verification_status, verification_note")
@@ -126,25 +150,40 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
       throw error;
     }
 
-    // Credit power ONLY when server-side TON Center verification explicitly confirmed receipt
+    let finalStatus = purchase.status;
     if (isAutoVerified) {
       const { data: user } = await supabaseAdmin
         .from("users")
-        .select("nova, mining_power")
+        .select("nova, base_mining_power, purchased_mining_power, bonus_mining_power")
         .eq("id", userId)
         .single();
-      if (user) {
-        const nextNova = Number(user.nova ?? 0) + Number(tier.novaPower);
-        const nextPower = Number(user.mining_power ?? 1000) + Number(tier.novaPower);
-        await supabaseAdmin
-          .from("users")
-          .update({ nova: nextNova, mining_power: nextPower })
-          .eq("id", userId);
+      const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
+      const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
+      const nextNovaEst = Number(user?.nova ?? 0) + Number(tier.novaPower);
+      const nextBasePower = Math.max(Number(user?.base_mining_power ?? 1000), miningPowerFromNova(nextNovaEst));
+      const nextPurchasedEst = Number(user?.purchased_mining_power ?? 0) + Number(tier.novaPower);
+      const dailyRate = MINING.dailyTon(
+        { basePower: nextBasePower, purchasedPower: nextPurchasedEst, bonusPower: Number(user?.bonus_mining_power ?? 0) },
+        swapRate,
+        mult
+      );
+
+      const { data: confirmed, error: confErr } = await supabaseAdmin.rpc("atomic_confirm_shop_purchase", {
+        p_purchase_id: purchase.id,
+        p_admin_id: null,
+        p_verification_status: "verified",
+        p_note: verification.note,
+        p_base_power: nextBasePower,
+        p_daily_rate: dailyRate,
+      });
+
+      if (!confErr && confirmed && confirmed[0]) {
+        finalStatus = "confirmed";
         await recordLedger({
           userId,
           asset: "NOVA",
           amount: Number(tier.novaPower),
-          balanceAfter: nextNova,
+          balanceAfter: Number(confirmed[0].new_nova),
           txType: "shop_purchase",
           referenceType: "shop_purchase",
           referenceId: purchase.id,
@@ -157,7 +196,7 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
 
     res.json({
       purchaseId: purchase.id,
-      status: purchase.status,
+      status: finalStatus,
       verificationStatus: purchase.verification_status,
       note: purchase.verification_note,
     });

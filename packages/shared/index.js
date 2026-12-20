@@ -15,32 +15,95 @@ export const MINING = {
   SESSION_DURATION_MS: 24 * 60 * 60 * 1000,
   DEFAULT_POWER: 1000,
   NOVA_PER_CLAIM: 1300,
-  hashesPerSession(power, multiplier = 1) {
-    const RATES = {
-      1_000: 0.00043458,  // Starter  → ~40 days
-      2_000: 0.00049666,  // Rising   → ~35 days
-      5_000: 0.00057944,  // Advanced → ~30 days
-      10_000: 0.00086916, // Master   → ~20 days
-      25_000: 0.00115888, // Elite    → ~15 days
-      50_000: 0.00173832, // Apex     → ~10 days
-    };
-    const p = Number(power);
-    const base = RATES[p] !== undefined ? RATES[p] : +(0.00043458 * (p / 1000)).toFixed(8);
+  BASE_RATES: {
+    1_000:  0.00043458, // Starter  → ~40 days
+    2_000:  0.00049666, // Rising   → ~35 days
+    5_000:  0.00057944, // Advanced → ~30 days
+    10_000: 0.00086916, // Master   → ~20 days
+    25_000: 0.00115888, // Elite    → ~15 days
+    50_000: 0.00173832, // Apex     → ~10 days
+  },
+  // Base hashes/session from NXP-tier power (capped at Apex 50K).
+  baseHashesPerSession(basePower, multiplier = 1) {
+    const p = Math.max(1000, Number(basePower || MINING.DEFAULT_POWER));
+    const tiers = [1_000, 2_000, 5_000, 10_000, 25_000, 50_000];
+    let matched = 1_000;
+    for (const t of tiers) {
+      if (p >= t) matched = t;
+    }
+    const base = MINING.BASE_RATES[matched] ?? MINING.BASE_RATES[1_000];
     return +(base * Number(multiplier || 1)).toFixed(8);
   },
-  dailyTon(power, rate = SWAP.HASH_TO_TON_RATE, multiplier = 1) {
-    return +(MINING.hashesPerSession(power, multiplier) * Number(rate)).toFixed(5);
+  // Incremental hashes/session from purchased shop upgrade power,
+  // mathematically anchored to advertised SHOP.TIERS dailyTon values
+  // so 8.75M power yields ~0.04861 TON/day instead of linearly exploding.
+  purchasedBonusDailyTon(purchasedPower, tierList = SHOP.TIERS) {
+    const p = Math.max(0, Number(purchasedPower || 0));
+    if (p <= 0) return 0;
+    const sorted = [...tierList]
+      .map((t) => ({ power: Number(t.novaPower ?? t.nova_power ?? 0), dailyTon: Number(t.dailyTon ?? t.daily_ton ?? 0) }))
+      .filter((t) => t.power > 0 && t.dailyTon > 0)
+      .sort((a, b) => a.power - b.power);
+    if (sorted.length === 0) return 0;
+    if (p <= sorted[0].power) {
+      return +(sorted[0].dailyTon * (p / sorted[0].power)).toFixed(8);
+    }
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = sorted[i - 1];
+      const curr = sorted[i];
+      if (p <= curr.power) {
+        const ratio = (p - prev.power) / (curr.power - prev.power);
+        return +(prev.dailyTon + ratio * (curr.dailyTon - prev.dailyTon)).toFixed(8);
+      }
+    }
+    const top = sorted[sorted.length - 1];
+    // Diminishing linear continuation above top tier matching top tier's TON/power efficiency
+    return +(top.dailyTon * (p / top.power)).toFixed(8);
+  },
+  // Total hashes/session combining base tier power + purchased upgrade power + bonus power.
+  hashesPerSession(powerOrBreakdown, multiplier = 1, rate = SWAP.HASH_TO_TON_RATE) {
+    const mult = Number(multiplier || 1);
+    const swapRate = Math.max(0.0001, Number(rate || SWAP.HASH_TO_TON_RATE));
+    if (powerOrBreakdown && typeof powerOrBreakdown === "object") {
+      const baseH = MINING.baseHashesPerSession(powerOrBreakdown.basePower ?? MINING.DEFAULT_POWER, 1);
+      const purchTon = MINING.purchasedBonusDailyTon(powerOrBreakdown.purchasedPower ?? 0);
+      const bonusTon = MINING.purchasedBonusDailyTon(powerOrBreakdown.bonusPower ?? 0);
+      const extraH = (purchTon + bonusTon) / swapRate;
+      return +((baseH + extraH) * mult).toFixed(8);
+    }
+    // Backward-compatible numeric argument:
+    // Values <= 50,000 match base tier rates; values > 50,000 treat excess as purchased upgrade power.
+    const total = Math.max(1000, Number(powerOrBreakdown || MINING.DEFAULT_POWER));
+    if (total <= 50_000 && MINING.BASE_RATES[total] !== undefined) {
+      return +(MINING.BASE_RATES[total] * mult).toFixed(8);
+    }
+    const baseCap = Math.min(total, 50_000);
+    const extraPower = Math.max(0, total - 50_000);
+    const baseH = MINING.baseHashesPerSession(baseCap, 1);
+    const extraH = MINING.purchasedBonusDailyTon(extraPower) / swapRate;
+    return +((baseH + extraH) * mult).toFixed(8);
+  },
+  dailyTon(powerOrBreakdown, rate = SWAP.HASH_TO_TON_RATE, multiplier = 1) {
+    return +(MINING.hashesPerSession(powerOrBreakdown, multiplier, rate) * Number(rate)).toFixed(5);
+  },
+  totalPower(basePower, purchasedPower = 0, bonusPower = 0) {
+    return Math.max(
+      MINING.DEFAULT_POWER,
+      Math.round(Number(basePower || MINING.DEFAULT_POWER)) +
+        Math.max(0, Math.round(Number(purchasedPower || 0))) +
+        Math.max(0, Math.round(Number(bonusPower || 0)))
+    );
   },
 };
 
 // ── POWER TIERS ──────────────────────────────────────────────────────────────
 export const NOVA_POWER_TIERS = [
-  { minNova: 1_000_000, power: 50_000, label: "Apex" },
-  { minNova:   500_000, power: 25_000, label: "Elite" },
-  { minNova:   100_000, power: 10_000, label: "Master" },
-  { minNova:    10_000, power:  5_000, label: "Advanced" },
-  { minNova:     1_000, power:  2_000, label: "Rising" },
-  { minNova:         0, power:  1_000, label: "Starter" },
+  { minNova: 1_000_000, power: 50_000, label: "Apex",     emoji: "⚡" },
+  { minNova:   500_000, power: 25_000, label: "Elite",    emoji: "💎" },
+  { minNova:   100_000, power: 10_000, label: "Master",   emoji: "🔮" },
+  { minNova:    10_000, power:  5_000, label: "Advanced", emoji: "🌟" },
+  { minNova:     1_000, power:  2_000, label: "Rising",   emoji: "🔥" },
+  { minNova:         0, power:  1_000, label: "Starter",  emoji: "🪙" },
 ];
 
 export function miningPowerFromNova(nova) {
@@ -90,6 +153,14 @@ export const SHOP = {
 // ── SLOT MACHINE ─────────────────────────────────────────────────────────────
 export const SLOTS = {
   SYMBOLS: ["N", "X", "M", "Au", "Ti", "Hz"],
+  SYMBOL_META: {
+    N:  { emoji: "⚡", label: "Bolt",    triple: 25 },
+    X:  { emoji: "💎", label: "Diamond", triple: 25 },
+    M:  { emoji: "🔮", label: "Orb",     triple: 10 },
+    Au: { emoji: "🌟", label: "Star",    triple: 10 },
+    Ti: { emoji: "🔥", label: "Flame",   triple: 10 },
+    Hz: { emoji: "🪙", label: "Coin",    triple: 10 },
+  },
   TRIPLE_REWARDS: {
     "NNN": 25,
     "XXX": 25,

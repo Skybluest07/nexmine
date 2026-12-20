@@ -22,7 +22,7 @@ Customer Mini App (Cloudflare Pages: apps/web)
         ▼
 NEXMINE API + Grammy Bot (Render: apps/api)  ◄── Bearer Admin JWT (separate secret/audience)
         │                                             ▲
-        ├── Supabase PostgreSQL (Migrations 0001+0002)│
+        ├── Supabase PostgreSQL (Migrations 0001–0005)│
         ├── TON Center v2 API (incoming tx verify)    │
         └── Telegram Bot API (webhook + broadcasts)   │
                                                       │
@@ -40,14 +40,16 @@ Owner Admin Console (Cloudflare Pages: apps/admin ────┘)
 2. Open **SQL Editor** and run migrations in order:
    - `supabase/migrations/0001_init.sql`
    - `supabase/migrations/0002_nexmine_upgrade.sql`
-3. Migration `0002_nexmine_upgrade.sql` adds:
-   - `app_config`, `tasks`, `shop_tiers`, `streak_claims`, `milestone_claims`
-   - `ledger_transactions`, `idempotency_keys`, `ad_events`
-   - `admin_users`, `admin_audit_logs`, `announcements`, `announcement_deliveries`
-   - Atomic RPCs: `atomic_swap_hashes_to_ton`, `atomic_request_withdrawal`
-   - `leaderboard_public` view
-   - Security hardening: removes permissive `users_update_own` and `users_select_all_authed` RLS policies and enables RLS on every new table.
-4. Note: When `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are not set (e.g. local preview), the API falls back to an in-memory database stub so all flows can be tested immediately.
+   - `supabase/migrations/0003_owner_bootstrap_lock.sql`
+   - `supabase/migrations/0004_database_permissions_and_rls_hardening.sql`
+   - `supabase/migrations/0005_economy_atomicity_and_indexes.sql`
+3. Key schema & security additions:
+   - `0002_nexmine_upgrade.sql`: `app_config`, `tasks`, `shop_tiers`, `streak_claims`, `milestone_claims`, `ledger_transactions`, `idempotency_keys`, `ad_events`, `admin_users`, `admin_audit_logs`, `announcements`, `announcement_deliveries`, `leaderboard_public` view, `atomic_swap_hashes_to_ton`, `atomic_request_withdrawal`, and RLS hardening.
+   - `0003_owner_bootstrap_lock.sql`: Single-owner unique index preventing concurrent owner initialization races.
+   - `0004_database_permissions_and_rls_hardening.sql`: Explicit `service_role` grants and locked-down RLS policies.
+   - `0005_economy_atomicity_and_indexes.sql`: Separated `base_mining_power`, `purchased_mining_power`, `bonus_mining_power` columns (+ backfill), `shop_purchases.chain_tx_hash` partial unique index, `tasks.verify_chat_id`, race-preventing unique/performance indexes (`dice_rolls_user_utc_day_uniq`, `mining_sessions_single_active_uniq`), and `service_role`-only atomic RPCs (`atomic_credit_user_ton`, `atomic_claim_mining_session`, `atomic_claim_streak`, `atomic_confirm_shop_purchase`, `atomic_reject_withdrawal_refund`, `atomic_adjust_user_balance`, `atomic_reward_ad_event`, `admin_overview_aggregates`, `admin_analytics_aggregates`).
+4. **Separated Mining Power Model**: `mining_power` is the sum of `base_mining_power` (NXP tier rate), `purchased_mining_power` (shop boosts matched to `SHOP.TIERS` `dailyTon`), and `bonus_mining_power` (admin/promo grants). Updating a user's NXP tier or adjusting NXP balance never wipes purchased or bonus power.
+5. Note: When `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are not set (e.g. local preview), the API falls back to an in-memory database stub so all flows can be tested immediately.
 
 ---
 
@@ -63,7 +65,7 @@ Owner Admin Console (Cloudflare Pages: apps/admin ────┘)
 | `PUBLIC_API_URL` | Yes | e.g. `https://nexmine-api.onrender.com` |
 | `PUBLIC_APP_URL` | Yes | Customer Mini App URL (for bot Launch button) |
 | `ADMIN_APP_URL` | Optional | Separate Admin Dashboard URL (e.g. `https://admin.nexmine.com`) |
-| `CORS_ORIGINS` | Yes | Comma-separated origins: `https://app.nexmine.com,https://admin.nexmine.com` |
+| `CORS_ORIGINS` | Yes | Comma-separated origins: `https://nexmine.pages.dev,https://nexmine-admin.pages.dev` |
 | `BOT_TOKEN` | Yes | Telegram bot token from `@BotFather` for `@GetNexMineBot` |
 | `BOT_USERNAME` | Yes | `GetNexMineBot` |
 | `BOT_WELCOME_IMAGE_URL` | Optional | HTTPS image URL sent on `/start` |
@@ -72,11 +74,12 @@ Owner Admin Console (Cloudflare Pages: apps/admin ────┘)
 | `SUPABASE_SERVICE_ROLE_KEY` | Yes | Supabase service-role key (server-side only, NEVER expose in `VITE_*`) |
 | `SUPABASE_JWT_SECRET` | Yes | Supabase JWT secret (signs user JWTs) |
 | `ADMIN_JWT_SECRET` | Yes | Distinct secret for Owner Admin JWTs (audience: `nexmine-admin`) |
-| `ADMIN_SECRET` | Optional | Break-glass env secret for emergency owner login |
+| `ADMIN_BOOTSTRAP_SECRET` | Yes (prod) | Required one-time secret for `POST /api/admin/auth/setup` owner creation (fails closed in production if unset) |
+| `ADMIN_SECRET` | Optional | Break-glass env secret for emergency owner login (also accepted as bootstrap fallback if `ADMIN_BOOTSTRAP_SECRET` is unset) |
 | `TON_WALLET_ADDRESS` | Yes (for shop) | Platform TON receiving wallet |
 | `TONCENTER_API_URL` | Optional | Defaults to `https://toncenter.com/api/v2` |
 | `TONCENTER_API_KEY` | Recommended | TON Center API key for higher rate limits |
-| `AD_POSTBACK_SECRET` | Optional | Secret for server-to-server rewarded ad postbacks |
+| `AD_POSTBACK_SECRET` | Optional | Secret header (`x-ad-postback-secret`) for server-to-server rewarded ad postbacks |
 
 ### 2. Cloudflare Pages Project #1 — Customer Mini App (`apps/web`)
 
@@ -112,13 +115,13 @@ Owner Admin Console (Cloudflare Pages: apps/admin ────┘)
 
 Pushing to `main` runs `.github/workflows/deploy.yml` automatically in safe order (with `concurrency: cancel-in-progress: false` so migrations never collide or get interrupted):
 
-1. **CI validation** — typecheck, build (`web`, `admin`, `api`), and integration tests.
+1. **CI validation** — typecheck, build (`web`, `admin`, `api`), integration tests, and `tonconnect-manifest.json` verification.
 2. **Change detection** — deploys only the services affected by the push (`workflow_dispatch` deploys all).
-3. **Supabase migrations** — `supabase db push --linked --yes` applies pending SQL files in `supabase/migrations/` (`0001_init.sql`, `0002_nexmine_upgrade.sql`, `0003_owner_bootstrap_lock.sql`, and any future migrations) in order and tracks applied versions automatically.
+3. **Supabase migrations** — `supabase db push --linked --yes` applies pending SQL files in `supabase/migrations/` (`0001_init.sql` through `0005_economy_atomicity_and_indexes.sql`, and any future migrations) in order and tracks applied versions automatically.
 4. **Render backend deploy** — triggers `RENDER_DEPLOY_HOOK_URL` *only after* migrations succeed (`autoDeploy: false` in `render.yaml`), then polls `/health` until the new commit SHA is live.
 5. **Telegram webhook sync & verification** — runs `scripts/register-telegram-webhook.mjs` to register and verify `https://<api>/telegram/webhook` with `TELEGRAM_WEBHOOK_SECRET`.
 6. **Cloudflare Pages deploys** — builds and publishes `apps/web/dist` and `apps/admin/dist` to their two separate Cloudflare Pages projects.
-7. **Post-deploy health check** — confirms HTTP 200 on `/health`, `/shop`, `/api/admin/auth/status`, the Customer Mini App, and the Owner Admin Console.
+7. **Post-deploy health check** — confirms HTTP 200 on `/health` (asserting `db=supabase` and `dbPermissions=ok`), `/shop`, `/api/admin/auth/status`, the Customer Mini App, the Owner Admin Console, and deployed `tonconnect-manifest.json` (must not reference `app.nexmine.com`).
 
 ### One-Time GitHub Actions Secrets (`Settings -> Secrets and variables -> Actions`)
 
@@ -143,7 +146,10 @@ Pushing to `main` runs `.github/workflows/deploy.yml` automatically in safe orde
 | `CLOUDFLARE_ADMIN_PROJECT` | Cloudflare Pages deploy | Project name for `apps/admin` |
 
 ### First-Run Owner Setup
-Once deployed, open your Owner Admin Console URL (`https://admin.nexmine.com`). When no owner exists in `admin_users`, the console presents the one-time **Create Owner Account** form (password hashed with `scrypt`). Migration `0003_owner_bootstrap_lock.sql` enforces a database-level single-owner unique index so initialization can only succeed once and cannot be raced.
+Once deployed, set `ADMIN_BOOTSTRAP_SECRET` on Render, then open your Owner Admin Console URL (`https://nexmine-admin.pages.dev`). When no owner exists in `admin_users`, the console presents the one-time **Create Owner Account** form requiring the matching **Bootstrap secret** (password hashed with `scrypt`). In production, setup fails closed (`503`) if neither `ADMIN_BOOTSTRAP_SECRET` nor `ADMIN_SECRET` is configured. Migration `0003_owner_bootstrap_lock.sql` enforces a database-level single-owner unique index so initialization can only succeed once and cannot be raced.
+
+### Note on TON Connect Manifest
+`apps/web/public/tonconnect-manifest.json` points to `https://nexmine.pages.dev` (not the legacy `app.nexmine.com` placeholder). Update this file if you attach a custom domain.
 
 ---
 

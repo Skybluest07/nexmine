@@ -74,7 +74,11 @@ export function verifyAdminJwt(token: string): AdminJwtPayload {
 }
 
 export function getClientIp(req: any): string {
-  const fwd = req.headers?.["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length) return fwd.split(",")[0].trim();
-  return req.ip || req.socket?.remoteAddress || "unknown";
+  // Rely on Express's req.ip which honors app.set("trust proxy", 1)
+  // rather than blindly trusting a spoofable client X-Forwarded-For header.
+  if (typeof req.ip === "string" && req.ip.length > 0) {
+    return req.ip.replace(/^::ffff:/, "");
+  }
+  const remote = req.socket?.remoteAddress;
+  return typeof remote === "string" && remote.length > 0 ? remote.replace(/^::ffff:/, "") : "unknown";
 }

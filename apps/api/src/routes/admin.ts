@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
-import { ADMIN_PERMISSIONS, miningPowerFromNova } from "@novamine/shared";
+import { ADMIN_PERMISSIONS, MINING, miningPowerFromNova } from "@novamine/shared";
 import { supabaseAdmin, isUsingMockDb } from "../lib/supabase.js";
 import { config } from "../config.js";
 import { getClientIp, hashPassword, signAdminJwt, timingSafeStringEqual, verifyPassword } from "../lib/security.js";
@@ -16,6 +16,28 @@ export const adminRouter = Router();
 
 const loginLimiter = rateLimit({ name: "admin-login", windowMs: 15 * 60 * 1000, max: 25 });
 
+function getBootstrapSecret(): string {
+  return (config.admin.bootstrapSecret || config.admin.envSecret || "").trim();
+}
+
+function parsePagination(req: any, defaultLimit = 100, maxLimit = 300) {
+  const limitRaw = Number(req.query?.limit ?? defaultLimit);
+  const offsetRaw = Number(req.query?.offset ?? 0);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, Math.floor(limitRaw)), maxLimit) : defaultLimit;
+  const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
+  return { limit, offset };
+}
+
+function isSafeHttpUrl(url: string | null | undefined): boolean {
+  if (!url) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 // ── 1. Auth Status, First-Run Owner Claim & Login ────────────────────────────
 adminRouter.get("/auth/status", async (_req, res, next) => {
   try {
@@ -23,8 +45,12 @@ adminRouter.get("/auth/status", async (_req, res, next) => {
       .from("admin_users")
       .select("id", { count: "exact", head: true });
     if (error) return next(error);
+    const initialized = (count ?? 0) > 0;
+    const bootstrapConfigured = Boolean(getBootstrapSecret());
     res.json({
-      initialized: (count ?? 0) > 0,
+      initialized,
+      bootstrapRequired: !initialized,
+      bootstrapConfigured,
       envSecretConfigured: Boolean(config.admin.envSecret),
       usingMockDb: isUsingMockDb,
     });
@@ -37,6 +63,7 @@ const SetupBody = z.object({
   email: z.string().trim().email().max(120),
   displayName: z.string().trim().min(2).max(80),
   password: z.string().min(8).max(128),
+  bootstrapSecret: z.string().min(1).max(256).optional(),
 });
 
 adminRouter.post("/auth/setup", loginLimiter, async (req, res, next) => {
@@ -48,6 +75,25 @@ adminRouter.post("/auth/setup", loginLimiter, async (req, res, next) => {
     if ((count ?? 0) > 0) {
       return res.status(409).json({ error: "Owner account has already been initialized." });
     }
+
+    const expectedBootstrap = getBootstrapSecret();
+    const suppliedBootstrap = String(
+      req.body?.bootstrapSecret ??
+        req.headers["x-admin-bootstrap-secret"] ??
+        req.headers["x-bootstrap-secret"] ??
+        ""
+    ).trim();
+
+    if (!expectedBootstrap) {
+      if (config.isProd) {
+        return res.status(503).json({
+          error: "Owner setup is locked until ADMIN_BOOTSTRAP_SECRET (or ADMIN_SECRET) is configured on the API server.",
+        });
+      }
+    } else if (!suppliedBootstrap || !timingSafeStringEqual(suppliedBootstrap, expectedBootstrap)) {
+      return res.status(403).json({ error: "Invalid bootstrap secret." });
+    }
+
     const { email, displayName, password } = SetupBody.parse(req.body);
     const normalizedEmail = email.toLowerCase();
     const { data: admin, error } = await supabaseAdmin
@@ -209,63 +255,36 @@ adminRouter.get("/auth/me", requireAdmin, (req: any, res) => {
 // ── 2. Overview & Analytics ──────────────────────────────────────────────────
 adminRouter.get("/overview", requireAdmin, requirePermission("overview"), async (_req, res, next) => {
   try {
-    const now = Date.now();
-    const dayAgo = new Date(now - 24 * 60 * 60 * 1000).toISOString();
-    const weekAgo = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString();
-
-    const [usersRes, sessionsRes, withdrawalsRes, purchasesRes, referralsRes, ledgerRes, auditRes] = await Promise.all([
-      supabaseAdmin.from("users").select("id, nova, ton_balance, hashes, mining_power, status, created_at, last_seen_at"),
-      supabaseAdmin.from("mining_sessions").select("id, started_at, claimed_at, hashes_earned"),
-      supabaseAdmin.from("withdrawals").select("id, amount_ton, status, requested_at"),
-      supabaseAdmin.from("shop_purchases").select("id, ton_paid, status, verification_status, created_at"),
-      supabaseAdmin.from("referrals").select("id, status, flagged_abuse, created_at"),
-      supabaseAdmin.from("ledger_transactions").select("asset, amount, tx_type, created_at").order("created_at", { ascending: false }).limit(500),
-      supabaseAdmin.from("admin_audit_logs").select("id, admin_email, action, target_type, target_id, note, created_at").order("created_at", { ascending: false }).limit(12),
+    const [aggRes, auditRes] = await Promise.all([
+      supabaseAdmin.rpc("admin_overview_aggregates"),
+      supabaseAdmin
+        .from("admin_audit_logs")
+        .select("id, admin_email, action, target_type, target_id, note, created_at")
+        .order("created_at", { ascending: false })
+        .limit(12),
     ]);
-
-    const users = usersRes.data ?? [];
-    const sessions = sessionsRes.data ?? [];
-    const withdrawals = withdrawalsRes.data ?? [];
-    const purchases = purchasesRes.data ?? [];
-    const referrals = referralsRes.data ?? [];
-    const ledger = ledgerRes.data ?? [];
-
-    const active24h = users.filter((u: any) => u.last_seen_at >= dayAgo).length;
-    const newToday = users.filter((u: any) => u.created_at >= dayAgo).length;
-    const newWeek = users.filter((u: any) => u.created_at >= weekAgo).length;
-    const suspendedCount = users.filter((u: any) => u.status && u.status !== "active").length;
-
-    const activeSessions = sessions.filter((s: any) => !s.claimed_at).length;
-    const claimedSessions = sessions.filter((s: any) => !!s.claimed_at).length;
-
-    const pendingWithdrawals = withdrawals.filter((w: any) => w.status === "pending");
-    const completedWithdrawals = withdrawals.filter((w: any) => w.status === "sent");
-    const confirmedPurchases = purchases.filter((p: any) => p.status === "confirmed");
-
-    const totalNovaIssued = ledger
-      .filter((l: any) => l.asset === "NOVA" && Number(l.amount) > 0)
-      .reduce((s: number, l: any) => s + Number(l.amount), 0);
-    const totalTonDeposits = confirmedPurchases.reduce((s: number, p: any) => s + Number(p.ton_paid ?? 0), 0);
+    if (aggRes.error) throw aggRes.error;
+    const raw = aggRes.data ?? {};
 
     res.json({
       kpis: {
-        totalUsers: users.length,
-        active24h,
-        newToday,
-        newWeek,
-        suspendedCount,
-        activeSessions,
-        claimedSessions,
-        totalNovaIssued,
-        pendingWithdrawalsCount: pendingWithdrawals.length,
-        pendingWithdrawalsTon: +pendingWithdrawals.reduce((s: number, w: any) => s + Number(w.amount_ton ?? 0), 0).toFixed(4),
-        completedWithdrawalsCount: completedWithdrawals.length,
-        completedWithdrawalsTon: +completedWithdrawals.reduce((s: number, w: any) => s + Number(w.amount_ton ?? 0), 0).toFixed(4),
-        totalReferrals: referrals.length,
-        activeReferrals: referrals.filter((r: any) => r.status === "active").length,
-        flaggedReferrals: referrals.filter((r: any) => r.flagged_abuse).length,
-        confirmedDepositsTon: +totalTonDeposits.toFixed(4),
-        confirmedOrdersCount: confirmedPurchases.length,
+        totalUsers: Number(raw.totalUsers ?? 0),
+        active24h: Number(raw.active24h ?? 0),
+        newToday: Number(raw.newToday ?? 0),
+        newWeek: Number(raw.newWeek ?? 0),
+        suspendedCount: Number(raw.suspendedCount ?? 0),
+        activeSessions: Number(raw.activeSessions ?? 0),
+        claimedSessions: Number(raw.claimedSessions ?? 0),
+        totalNovaIssued: Number(raw.totalNovaIssued ?? 0),
+        pendingWithdrawalsCount: Number(raw.pendingWithdrawalsCount ?? 0),
+        pendingWithdrawalsTon: +Number(raw.pendingWithdrawalsTon ?? 0).toFixed(4),
+        completedWithdrawalsCount: Number(raw.completedWithdrawalsCount ?? 0),
+        completedWithdrawalsTon: +Number(raw.completedWithdrawalsTon ?? 0).toFixed(4),
+        totalReferrals: Number(raw.totalReferrals ?? 0),
+        activeReferrals: Number(raw.activeReferrals ?? 0),
+        flaggedReferrals: Number(raw.flaggedReferrals ?? 0),
+        confirmedDepositsTon: +Number(raw.confirmedDepositsTon ?? 0).toFixed(4),
+        confirmedOrdersCount: Number(raw.confirmedOrdersCount ?? 0),
       },
       systemHealth: {
         database: isUsingMockDb ? "in_memory_stub" : "supabase_connected",
@@ -282,42 +301,11 @@ adminRouter.get("/overview", requireAdmin, requirePermission("overview"), async 
 
 adminRouter.get("/analytics", requireAdmin, requirePermission("analytics"), async (_req, res, next) => {
   try {
-    const [usersRes, purchasesRes, withdrawalsRes, sessionsRes, ledgerRes] = await Promise.all([
-      supabaseAdmin.from("users").select("id, nova, ton_balance, mining_power, created_at, last_seen_at"),
-      supabaseAdmin.from("shop_purchases").select("ton_paid, status, created_at"),
-      supabaseAdmin.from("withdrawals").select("amount_ton, status, requested_at"),
-      supabaseAdmin.from("mining_sessions").select("id, started_at, claimed_at"),
-      supabaseAdmin.from("ledger_transactions").select("asset, amount, tx_type, created_at"),
-    ]);
-
-    const users = usersRes.data ?? [];
-    const ledger = ledgerRes.data ?? [];
-    const byType: Record<string, { count: number; nova: number; ton: number }> = {};
-    for (const l of ledger) {
-      if (!byType[l.tx_type]) byType[l.tx_type] = { count: 0, nova: 0, ton: 0 };
-      byType[l.tx_type].count += 1;
-      if (l.asset === "NOVA") byType[l.tx_type].nova += Number(l.amount ?? 0);
-      if (l.asset === "TON") byType[l.tx_type].ton += Number(l.amount ?? 0);
-    }
-
-    // 7-day growth series
-    const days: Array<{ date: string; signups: number; claims: number }> = [];
-    for (let i = 6; i >= 0; i--) {
-      const d = new Date(Date.now() - i * 86400_000).toISOString().slice(0, 10);
-      days.push({
-        date: d,
-        signups: users.filter((u: any) => String(u.created_at ?? "").startsWith(d)).length,
-        claims: (sessionsRes.data ?? []).filter((s: any) => String(s.claimed_at ?? "").startsWith(d)).length,
-      });
-    }
-
+    const { data, error } = await supabaseAdmin.rpc("admin_analytics_aggregates");
+    if (error) throw error;
     res.json({
-      dailySeries: days,
-      ledgerByType: Object.entries(byType).map(([type, v]) => ({ type, ...v })),
-      users,
-      purchases: purchasesRes.data ?? [],
-      withdrawals: withdrawalsRes.data ?? [],
-      sessions: sessionsRes.data ?? [],
+      dailySeries: Array.isArray(data?.dailySeries) ? data.dailySeries : [],
+      ledgerByType: Array.isArray(data?.ledgerByType) ? data.ledgerByType : [],
     });
   } catch (err) {
     next(err);
@@ -329,12 +317,13 @@ adminRouter.get("/users", requireAdmin, requirePermission("users"), async (req, 
   try {
     const q = String(req.query.q ?? "").trim().toLowerCase();
     const status = String(req.query.status ?? "").trim();
+    const { limit, offset } = parsePagination(req, 200, 500);
 
     let query = supabaseAdmin
       .from("users")
-      .select("id, telegram_id, username, first_name, last_name, nova, hashes, ton_balance, mining_power, status, restriction_reason, internal_notes, created_at, last_seen_at")
+      .select("id, telegram_id, username, first_name, last_name, nova, hashes, ton_balance, mining_power, base_mining_power, purchased_mining_power, bonus_mining_power, status, restriction_reason, internal_notes, created_at, last_seen_at")
       .order("last_seen_at", { ascending: false })
-      .limit(300);
+      .range(offset, offset + limit - 1);
 
     if (status && ["active", "suspended", "banned"].includes(status)) {
       query = query.eq("status", status);
@@ -352,7 +341,7 @@ adminRouter.get("/users", requireAdmin, requirePermission("users"), async (req, 
         )
       : data ?? [];
 
-    res.json({ users: filtered });
+    res.json({ users: filtered, pagination: { limit, offset } });
   } catch (err) {
     next(err);
   }
@@ -445,7 +434,8 @@ const AdjustBody = z.object({
   reason: z.string().trim().min(3).max(300),
 });
 
-// Audited balance adjustment ONLY — always creates an immutable ledger record + audit log
+// Audited atomic balance adjustment — always creates an immutable ledger record + audit log
+// Preserves purchased_mining_power and bonus_mining_power when adjusting NOVA.
 adminRouter.post("/users/:id/adjust-balance", requireAdmin, requirePermission("users"), async (req: any, res, next) => {
   try {
     const { id } = req.params;
@@ -453,30 +443,27 @@ adminRouter.post("/users/:id/adjust-balance", requireAdmin, requirePermission("u
 
     const { data: user } = await supabaseAdmin
       .from("users")
-      .select("id, nova, hashes, ton_balance, mining_power")
+      .select("id, nova, hashes, ton_balance, base_mining_power, purchased_mining_power, bonus_mining_power")
       .eq("id", id)
       .maybeSingle();
     if (!user) return res.status(404).json({ error: "User not found" });
 
-    const field = asset === "NOVA" ? "nova" : asset === "HASHES" ? "hashes" : "ton_balance";
-    const beforeVal = Number(user[field] ?? 0);
-    const nextVal = +(beforeVal + amount).toFixed(asset === "NOVA" ? 0 : 8);
-    if (nextVal < 0) {
-      return res.status(400).json({ error: `Adjustment would make ${asset} balance negative.` });
+    const estimatedNova = Math.max(0, Math.round(Number(user.nova ?? 0) + amount));
+    const basePower = asset === "NOVA" ? Math.max(1000, miningPowerFromNova(estimatedNova)) : null;
+
+    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc("atomic_adjust_user_balance", {
+      p_user_id: id,
+      p_asset: asset,
+      p_amount: amount,
+      p_base_power: basePower,
+    });
+    if (rpcErr || !rpcRes || !rpcRes[0]) {
+      return res.status(400).json({ error: rpcErr?.message ?? "Adjustment failed" });
     }
 
-    const patch: Record<string, any> = { [field]: nextVal };
-    if (asset === "NOVA") {
-      patch.mining_power = Math.max(1000, miningPowerFromNova(nextVal));
-    }
-
-    const { data: updated, error } = await supabaseAdmin
-      .from("users")
-      .update(patch)
-      .eq("id", id)
-      .select("id, nova, hashes, ton_balance, mining_power")
-      .single();
-    if (error) throw error;
+    const r = rpcRes[0];
+    const beforeVal = Number(r.before_val);
+    const nextVal = Number(r.after_val);
 
     await recordLedger({
       userId: id,
@@ -495,23 +482,39 @@ adminRouter.post("/users/:id/adjust-balance", requireAdmin, requirePermission("u
       action: "balance_adjusted",
       targetType: "user",
       targetId: id,
-      beforeState: { [field]: beforeVal },
-      afterState: { [field]: nextVal, asset, delta: amount },
+      beforeState: { [asset.toLowerCase()]: beforeVal },
+      afterState: { [asset.toLowerCase()]: nextVal, asset, delta: amount },
       note: reason,
       ipAddress: getClientIp(req),
     });
 
-    res.json({ ok: true, user: updated });
+    res.json({
+      ok: true,
+      user: {
+        id,
+        nova: Number(r.new_nova),
+        hashes: Number(r.new_hashes),
+        ton_balance: Number(r.new_ton),
+        mining_power: Number(r.new_mining_power),
+        base_mining_power: Number(r.new_base_power),
+        purchased_mining_power: Number(r.new_purchased_power),
+      },
+    });
   } catch (err) {
     next(err);
   }
 });
 
 // ── 4. Mining Management ─────────────────────────────────────────────────────
-adminRouter.get("/mining", requireAdmin, requirePermission("mining"), async (_req, res, next) => {
+adminRouter.get("/mining", requireAdmin, requirePermission("mining"), async (req, res, next) => {
   try {
+    const { limit, offset } = parsePagination(req, 100, 300);
     const [sessionsRes, cfg] = await Promise.all([
-      supabaseAdmin.from("mining_sessions").select("*").order("started_at", { ascending: false }).limit(100),
+      supabaseAdmin
+        .from("mining_sessions")
+        .select("*")
+        .order("started_at", { ascending: false })
+        .range(offset, offset + limit - 1),
       getPlatformConfig(),
     ]);
     const sessions = sessionsRes.data ?? [];
@@ -533,6 +536,7 @@ adminRouter.get("/mining", requireAdmin, requirePermission("mining"), async (_re
       },
       activeCount: sessions.filter((s: any) => !s.claimed_at).length,
       sessions: sessions.map((s: any) => ({ ...s, user: userMap[s.user_id] ?? null })),
+      pagination: { limit, offset },
     });
   } catch (err) {
     next(err);
@@ -540,14 +544,15 @@ adminRouter.get("/mining", requireAdmin, requirePermission("mining"), async (_re
 });
 
 // ── 5. Referrals Management ──────────────────────────────────────────────────
-adminRouter.get("/referrals", requireAdmin, requirePermission("referrals"), async (_req, res, next) => {
+adminRouter.get("/referrals", requireAdmin, requirePermission("referrals"), async (req, res, next) => {
   try {
+    const { limit, offset } = parsePagination(req, 200, 500);
     const [refsRes, cfg] = await Promise.all([
       supabaseAdmin
         .from("referrals")
         .select("id, referrer_id, referred_id, status, active_days_this_month, nova_earned, ton_earned, flagged_abuse, created_at, referred:referred_id ( id, username, first_name, telegram_id )")
         .order("created_at", { ascending: false })
-        .limit(200),
+        .range(offset, offset + limit - 1),
       getPlatformConfig(),
     ]);
     const rows = refsRes.data ?? [];
@@ -568,6 +573,7 @@ adminRouter.get("/referrals", requireAdmin, requirePermission("referrals"), asyn
         withdraw_required_refs: Number(cfg.withdraw_required_refs ?? 5),
       },
       referrals: rows.map((r: any) => ({ ...r, referrer: referrerMap[r.referrer_id] ?? null })),
+      pagination: { limit, offset },
     });
   } catch (err) {
     next(err);
@@ -597,11 +603,12 @@ adminRouter.patch("/referrals/:id/flag", requireAdmin, requirePermission("referr
 adminRouter.get("/withdrawals", requireAdmin, requirePermission("withdrawals"), async (req, res, next) => {
   try {
     const status = String(req.query.status ?? "").trim();
+    const { limit, offset } = parsePagination(req, 200, 500);
     let q = supabaseAdmin
       .from("withdrawals")
       .select("id, user_id, amount_ton, wallet_address, status, tx_hash, requested_at, processed_at, notes")
       .order("requested_at", { ascending: false })
-      .limit(200);
+      .range(offset, offset + limit - 1);
     if (status) q = q.eq("status", status);
 
     const { data, error } = await q;
@@ -615,16 +622,24 @@ adminRouter.get("/withdrawals", requireAdmin, requirePermission("withdrawals"), 
         .in("id", ids);
       (users ?? []).forEach((u: any) => { userMap[u.id] = u; });
     }
-    res.json({ withdrawals: data ?? [], userMap });
+    res.json({ withdrawals: data ?? [], userMap, pagination: { limit, offset } });
   } catch (err) {
     next(err);
   }
 });
 
+const WithdrawalActionBody = z.object({
+  action: z.enum(["approve", "reject"]),
+  txHash: z.string().trim().max(256).optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+
 adminRouter.patch("/withdrawals/:id", requireAdmin, requirePermission("withdrawals"), async (req: any, res, next) => {
   try {
     const { id } = req.params;
-    const { action, txHash, notes } = req.body ?? {};
+    const { action, txHash, notes } = WithdrawalActionBody.parse(req.body ?? {});
+    const adminId = req.admin.sub === "env-owner" ? null : req.admin.sub;
+
     const { data: row } = await supabaseAdmin
       .from("withdrawals")
       .select("id, user_id, amount_ton, status")
@@ -633,57 +648,50 @@ adminRouter.patch("/withdrawals/:id", requireAdmin, requirePermission("withdrawa
 
     if (!row) return res.status(404).json({ error: "Withdrawal not found" });
     if (row.status !== "pending") {
-      return res.status(400).json({ error: `Already processed (status: ${row.status})` });
+      return res.status(409).json({ error: `Already processed (status: ${row.status})` });
     }
 
     if (action === "approve") {
-      await supabaseAdmin
+      const { data: updated, error: updErr } = await supabaseAdmin
         .from("withdrawals")
         .update({
           status: "sent",
-          tx_hash: txHash ? String(txHash).trim() : null,
+          tx_hash: txHash || null,
           notes: notes ?? null,
           processed_at: new Date().toISOString(),
-          processed_by: req.admin.sub === "env-owner" ? null : req.admin.sub,
+          processed_by: adminId,
         })
-        .eq("id", id);
-    } else if (action === "reject") {
-      const { data: user } = await supabaseAdmin
-        .from("users")
-        .select("ton_balance")
-        .eq("id", row.user_id)
+        .eq("id", id)
+        .eq("status", "pending")
+        .select("id")
         .maybeSingle();
-      if (user) {
-        const refundedBalance = +(Number(user.ton_balance ?? 0) + Number(row.amount_ton)).toFixed(9);
-        await supabaseAdmin.from("users").update({ ton_balance: refundedBalance }).eq("id", row.user_id);
-        await recordLedger({
-          userId: row.user_id,
-          asset: "TON",
-          amount: Number(row.amount_ton),
-          balanceAfter: refundedBalance,
-          txType: "withdraw_refund",
-          referenceType: "withdrawal",
-          referenceId: id,
-          idempotencyKey: `withdraw_refund:${id}`,
-          description: notes || "Withdrawal rejected and refunded",
-          actorAdminId: req.admin.sub === "env-owner" ? undefined : req.admin.sub,
-        });
-      }
-      await supabaseAdmin
-        .from("withdrawals")
-        .update({
-          status: "rejected",
-          notes: notes ?? null,
-          processed_at: new Date().toISOString(),
-          processed_by: req.admin.sub === "env-owner" ? null : req.admin.sub,
-        })
-        .eq("id", id);
+      if (updErr) throw updErr;
+      if (!updated) return res.status(409).json({ error: "Withdrawal already processed" });
     } else {
-      return res.status(400).json({ error: "Invalid action. Use 'approve' or 'reject'." });
+      const { data: refundRes, error: refundErr } = await supabaseAdmin.rpc("atomic_reject_withdrawal_refund", {
+        p_withdrawal_id: id,
+        p_admin_id: adminId,
+        p_notes: notes ?? null,
+      });
+      if (refundErr || !refundRes || !refundRes[0]) {
+        return res.status(409).json({ error: refundErr?.message ?? "Withdrawal already processed" });
+      }
+      await recordLedger({
+        userId: row.user_id,
+        asset: "TON",
+        amount: Number(refundRes[0].amount_ton ?? row.amount_ton),
+        balanceAfter: Number(refundRes[0].new_ton),
+        txType: "withdraw_refund",
+        referenceType: "withdrawal",
+        referenceId: id,
+        idempotencyKey: `withdraw_refund:${id}`,
+        description: notes || "Withdrawal rejected and refunded",
+        actorAdminId: adminId ?? undefined,
+      });
     }
 
     await recordAdminAudit({
-      adminId: req.admin.sub === "env-owner" ? null : req.admin.sub,
+      adminId,
       adminEmail: req.admin.email,
       action: `withdrawal_${action}`,
       targetType: "withdrawal",
@@ -701,20 +709,21 @@ adminRouter.patch("/withdrawals/:id", requireAdmin, requirePermission("withdrawa
 });
 
 // ── 7. TON & Payments ────────────────────────────────────────────────────────
-adminRouter.get("/purchases", requireAdmin, requirePermission("payments"), async (_req, res, next) => {
+adminRouter.get("/purchases", requireAdmin, requirePermission("payments"), async (req, res, next) => {
   try {
+    const { limit, offset } = parsePagination(req, 200, 500);
     const { data, error } = await supabaseAdmin
       .from("shop_purchases")
       .select("*")
       .order("created_at", { ascending: false })
-      .limit(200);
+      .range(offset, offset + limit - 1);
     if (error) throw error;
     const ids = [...new Set((data ?? []).map((r: any) => r.user_id))];
     const userMap: Record<string, any> = {};
     if (ids.length) {
       const { data: users } = await supabaseAdmin
         .from("users")
-        .select("id, username, first_name, telegram_id, nova, mining_power")
+        .select("id, username, first_name, telegram_id, nova, mining_power, purchased_mining_power")
         .in("id", ids);
       (users ?? []).forEach((u: any) => { userMap[u.id] = u; });
     }
@@ -723,6 +732,7 @@ adminRouter.get("/purchases", requireAdmin, requirePermission("payments"), async
       userMap,
       tonWalletAddress: config.ton.walletAddress ?? "",
       tonVerificationConfigured: Boolean(config.ton.walletAddress),
+      pagination: { limit, offset },
     });
   } catch (err) {
     next(err);
@@ -745,6 +755,7 @@ adminRouter.post("/purchases/:id/verify", requireAdmin, requirePermission("payme
       .from("shop_purchases")
       .update({
         verification_status: result.status,
+        chain_tx_hash: result.canonicalTxHash ?? row.chain_tx_hash ?? null,
         sender_address: result.senderAddress ?? row.sender_address,
         destination_address: result.destinationAddress || row.destination_address,
         verified_amount_ton: result.verifiedAmountTon ?? row.verified_amount_ton,
@@ -759,7 +770,7 @@ adminRouter.post("/purchases/:id/verify", requireAdmin, requirePermission("payme
       action: "payment_reverified",
       targetType: "shop_purchase",
       targetId: id,
-      afterState: { verificationStatus: result.status },
+      afterState: { verificationStatus: result.status, canonicalTxHash: result.canonicalTxHash ?? null },
       note: result.note,
       ipAddress: getClientIp(req),
     });
@@ -770,66 +781,85 @@ adminRouter.post("/purchases/:id/verify", requireAdmin, requirePermission("payme
   }
 });
 
+const PurchaseActionBody = z.object({
+  action: z.enum(["confirm", "reject"]),
+  note: z.string().trim().max(500).optional(),
+});
+
 adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"), async (req: any, res, next) => {
   try {
     const { id } = req.params;
-    const { action, note } = req.body ?? {};
+    const { action, note } = PurchaseActionBody.parse(req.body ?? {});
+    const adminId = req.admin.sub === "env-owner" ? null : req.admin.sub;
+
     const { data: row } = await supabaseAdmin
       .from("shop_purchases")
       .select("*")
       .eq("id", id)
       .maybeSingle();
     if (!row) return res.status(404).json({ error: "Purchase not found" });
-    if (row.status !== "pending") return res.status(400).json({ error: "Already processed" });
+    if (row.status !== "pending") return res.status(409).json({ error: "Already processed" });
 
     if (action === "confirm") {
-      const { data: user } = await supabaseAdmin
-        .from("users")
-        .select("nova, mining_power")
-        .eq("id", row.user_id)
-        .maybeSingle();
-      if (user) {
-        const nextNova = Number(user.nova ?? 0) + Number(row.nova_granted);
-        const nextPower = Number(user.mining_power ?? 1000) + Number(row.nova_granted);
-        await supabaseAdmin
+      const [{ data: user }, cfg] = await Promise.all([
+        supabaseAdmin
           .from("users")
-          .update({ nova: nextNova, mining_power: nextPower })
-          .eq("id", row.user_id);
-        await recordLedger({
-          userId: row.user_id,
-          asset: "NOVA",
-          amount: Number(row.nova_granted),
-          balanceAfter: nextNova,
-          txType: "shop_purchase",
-          referenceType: "shop_purchase",
-          referenceId: id,
-          idempotencyKey: `purchase:${id}`,
-          description: note || `Admin confirmed purchase ${row.tier_id}`,
-          actorAdminId: req.admin.sub === "env-owner" ? undefined : req.admin.sub,
-        });
-        await recordActivity(row.user_id, "buy", { label: row.tier_id, ton: row.ton_paid });
+          .select("nova, base_mining_power, purchased_mining_power, bonus_mining_power")
+          .eq("id", row.user_id)
+          .maybeSingle(),
+        getPlatformConfig(),
+      ]);
+      const nextNovaEst = Number(user?.nova ?? 0) + Number(row.nova_granted ?? 0);
+      const nextBase = Math.max(Number(user?.base_mining_power ?? 1000), miningPowerFromNova(nextNovaEst));
+      const nextPurchased = Number(user?.purchased_mining_power ?? 0) + Number(row.nova_granted ?? 0);
+      const bonusPower = Number(user?.bonus_mining_power ?? 0);
+      const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
+      const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
+      const nextDailyRate = MINING.hashesPerSession(
+        { basePower: nextBase, purchasedPower: nextPurchased, bonusPower },
+        mult,
+        swapRate
+      );
+
+      const { data: confirmRes, error: confirmErr } = await supabaseAdmin.rpc("atomic_confirm_shop_purchase", {
+        p_purchase_id: id,
+        p_admin_id: adminId,
+        p_verification_status: row.verification_status === "verified" ? "verified" : "manual_approved",
+        p_note: note ?? null,
+        p_base_power: nextBase,
+        p_daily_rate: nextDailyRate,
+      });
+      if (confirmErr || !confirmRes || !confirmRes[0]) {
+        return res.status(409).json({ error: confirmErr?.message ?? "Purchase already processed" });
       }
-      await supabaseAdmin
-        .from("shop_purchases")
-        .update({
-          status: "confirmed",
-          verification_status: row.verification_status === "verified" ? "verified" : "manual_approved",
-          verification_note: note ?? row.verification_note,
-          confirmed_at: new Date().toISOString(),
-          processed_by: req.admin.sub === "env-owner" ? null : req.admin.sub,
-        })
-        .eq("id", id);
-    } else if (action === "reject") {
-      await supabaseAdmin
+      const c = confirmRes[0];
+      await recordLedger({
+        userId: row.user_id,
+        asset: "NOVA",
+        amount: Number(row.nova_granted),
+        balanceAfter: Number(c.new_nova),
+        txType: "shop_purchase",
+        referenceType: "shop_purchase",
+        referenceId: id,
+        idempotencyKey: `purchase:${id}`,
+        description: note || `Admin confirmed purchase ${row.tier_id}`,
+        actorAdminId: adminId ?? undefined,
+      });
+      await recordActivity(row.user_id, "buy", { label: row.tier_id, ton: row.ton_paid });
+    } else {
+      const { data: updated, error: updErr } = await supabaseAdmin
         .from("shop_purchases")
         .update({ status: "rejected", verification_note: note ?? row.verification_note })
-        .eq("id", id);
-    } else {
-      return res.status(400).json({ error: "Invalid action" });
+        .eq("id", id)
+        .eq("status", "pending")
+        .select("id")
+        .maybeSingle();
+      if (updErr) throw updErr;
+      if (!updated) return res.status(409).json({ error: "Already processed" });
     }
 
     await recordAdminAudit({
-      adminId: req.admin.sub === "env-owner" ? null : req.admin.sub,
+      adminId,
       adminEmail: req.admin.email,
       action: `purchase_${action}`,
       targetType: "shop_purchase",
@@ -845,6 +875,21 @@ adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"),
 });
 
 // ── 8. Shop Tiers & Tasks ────────────────────────────────────────────────────
+const ShopTierSchema = z.object({
+  id: z.string().trim().min(1).max(60).regex(/^[a-zA-Z0-9_-]+$/),
+  label: z.string().trim().min(1).max(80),
+  novaPower: z.number().positive().finite().optional(),
+  nova_power: z.number().positive().finite().optional(),
+  priceTon: z.number().positive().finite().optional(),
+  price_ton: z.number().positive().finite().optional(),
+  dailyTon: z.number().min(0).finite().optional(),
+  daily_ton: z.number().min(0).finite().optional(),
+  monthTon: z.number().min(0).finite().optional(),
+  month_ton: z.number().min(0).finite().optional(),
+  hot: z.boolean().optional(),
+  active: z.boolean().optional(),
+});
+
 adminRouter.get("/shop-tiers", requireAdmin, requirePermission("shop"), async (_req, res, next) => {
   try {
     const { data, error } = await supabaseAdmin
@@ -860,19 +905,25 @@ adminRouter.get("/shop-tiers", requireAdmin, requirePermission("shop"), async (_
 
 adminRouter.put("/shop-tiers", requireAdmin, requirePermission("shop"), async (req: any, res, next) => {
   try {
-    const { tiers } = req.body;
-    if (!Array.isArray(tiers)) return res.status(400).json({ error: "tiers must be an array" });
-    const rows = tiers.map((t: any, i: number) => ({
-      id: String(t.id).trim(),
-      label: String(t.label).trim(),
-      nova_power: Number(t.novaPower ?? t.nova_power),
-      price_ton: Number(t.priceTon ?? t.price_ton),
-      daily_ton: Number(t.dailyTon ?? t.daily_ton ?? 0),
-      month_ton: Number(t.monthTon ?? t.month_ton ?? 0),
-      hot: !!t.hot,
-      active: t.active !== false,
-      sort_order: i + 1,
-    }));
+    const parsed = z.object({ tiers: z.array(ShopTierSchema).min(1).max(50) }).parse(req.body);
+    const rows = parsed.tiers.map((t, i) => {
+      const novaPower = Number(t.novaPower ?? t.nova_power);
+      const priceTon = Number(t.priceTon ?? t.price_ton);
+      if (!(novaPower > 0) || !(priceTon > 0)) {
+        throw Object.assign(new Error(`Invalid power or price for tier ${t.id}`), { status: 400 });
+      }
+      return {
+        id: t.id,
+        label: t.label,
+        nova_power: Math.round(novaPower),
+        price_ton: priceTon,
+        daily_ton: Number(t.dailyTon ?? t.daily_ton ?? 0),
+        month_ton: Number(t.monthTon ?? t.month_ton ?? 0),
+        hot: Boolean(t.hot),
+        active: t.active !== false,
+        sort_order: i + 1,
+      };
+    });
     const { error } = await supabaseAdmin.from("shop_tiers").upsert(rows);
     if (error) throw error;
     await recordAdminAudit({
@@ -898,19 +949,35 @@ adminRouter.get("/tasks", requireAdmin, requirePermission("rewards"), async (_re
   }
 });
 
+const TaskSchema = z.object({
+  id: z.string().trim().max(80).optional(),
+  label: z.string().trim().min(2).max(120),
+  description: z.string().trim().max(400).optional(),
+  reward: z.number().min(0).max(1_000_000).finite(),
+  action: z.string().trim().min(1).max(30).default("Claim"),
+  url: z.string().trim().max(500).nullable().optional(),
+  category: z.string().trim().min(1).max(40).default("community"),
+  verify_chat_id: z.string().trim().max(100).nullable().optional(),
+  active: z.boolean().optional(),
+});
+
 adminRouter.post("/tasks", requireAdmin, requirePermission("rewards"), async (req: any, res, next) => {
   try {
-    const t = req.body ?? {};
-    const id = String(t.id || `task_${Date.now()}`).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+    const parsed = TaskSchema.parse(req.body ?? {});
+    if (parsed.url && !isSafeHttpUrl(parsed.url)) {
+      return res.status(400).json({ error: "Task URL must start with http:// or https://" });
+    }
+    const id = String(parsed.id || `task_${Date.now()}`).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
     const row = {
       id,
-      label: String(t.label ?? "New Task").trim(),
-      description: String(t.description ?? "").trim(),
-      reward: Math.max(0, Number(t.reward ?? 0)),
-      action: String(t.action ?? "Claim").trim(),
-      url: t.url ? String(t.url).trim() : null,
-      category: String(t.category ?? "community"),
-      active: t.active !== false,
+      label: parsed.label,
+      description: parsed.description ?? "",
+      reward: Math.round(parsed.reward),
+      action: parsed.action,
+      url: parsed.url || null,
+      category: parsed.category,
+      verify_chat_id: parsed.verify_chat_id || null,
+      active: parsed.active !== false,
     };
     const { data, error } = await supabaseAdmin.from("tasks").upsert(row).select("*").single();
     if (error) throw error;
@@ -955,6 +1022,9 @@ const AnnouncementBody = z.object({
 adminRouter.post("/announcements", requireAdmin, requirePermission("announcements"), async (req: any, res, next) => {
   try {
     const input = AnnouncementBody.parse(req.body);
+    const needsTelegram = input.sendNow && (input.channel === "telegram" || input.channel === "both");
+    const initialStatus = input.sendNow ? (needsTelegram ? "sending" : "sent") : "draft";
+
     const { data: created, error } = await supabaseAdmin
       .from("announcements")
       .insert({
@@ -963,45 +1033,55 @@ adminRouter.post("/announcements", requireAdmin, requirePermission("announcement
         audience: input.audience,
         channel: input.channel,
         pinned: input.pinned,
-        status: input.sendNow ? "sending" : "draft",
+        status: initialStatus,
+        sent_at: initialStatus === "sent" ? new Date().toISOString() : null,
         created_by: req.admin.sub === "env-owner" ? null : req.admin.sub,
       })
       .select("*")
       .single();
     if (error) throw error;
 
-    let delivery = { sentCount: 0, failedCount: 0, blockedCount: 0, botActive: Boolean(getBot()) };
-    if (input.sendNow) {
-      if (input.channel === "telegram" || input.channel === "both") {
-        const { data: users } = await supabaseAdmin
-          .from("users")
-          .select("id, telegram_id, mining_power, created_at, last_seen_at, bot_blocked, notifications_muted")
-          .eq("status", "active");
-        const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
-        const targets = (users ?? []).filter((u: any) => {
-          if (u.notifications_muted) return false;
-          if (input.audience === "active_miners") return u.last_seen_at >= weekAgo;
-          if (input.audience === "high_power") return Number(u.mining_power ?? 0) >= 10_000;
-          if (input.audience === "new_users") return u.created_at >= weekAgo;
-          return true;
-        });
-        delivery = await broadcastTelegramMessage({
-          announcementId: created.id,
-          title: input.title,
-          body: input.body,
-          users: targets,
-        });
-      }
-      await supabaseAdmin
-        .from("announcements")
-        .update({
-          status: "sent",
-          sent_count: delivery.sentCount,
-          failed_count: delivery.failedCount,
-          blocked_count: delivery.blockedCount,
-          sent_at: new Date().toISOString(),
-        })
-        .eq("id", created.id);
+    const botActive = Boolean(getBot());
+    if (needsTelegram) {
+      const announcementId = created.id;
+      setImmediate(async () => {
+        try {
+          const { data: users } = await supabaseAdmin
+            .from("users")
+            .select("id, telegram_id, mining_power, created_at, last_seen_at, bot_blocked, notifications_muted")
+            .eq("status", "active");
+          const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
+          const targets = (users ?? []).filter((u: any) => {
+            if (u.notifications_muted) return false;
+            if (input.audience === "active_miners") return u.last_seen_at >= weekAgo;
+            if (input.audience === "high_power") return Number(u.mining_power ?? 0) >= 10_000;
+            if (input.audience === "new_users") return u.created_at >= weekAgo;
+            return true;
+          });
+          const delivery = await broadcastTelegramMessage({
+            announcementId,
+            title: input.title,
+            body: input.body,
+            users: targets,
+          });
+          await supabaseAdmin
+            .from("announcements")
+            .update({
+              status: "sent",
+              sent_count: delivery.sentCount,
+              failed_count: delivery.failedCount,
+              blocked_count: delivery.blockedCount,
+              sent_at: new Date().toISOString(),
+            })
+            .eq("id", announcementId);
+        } catch (err: any) {
+          console.error("[admin] async broadcast failed:", err?.message ?? err);
+          await supabaseAdmin
+            .from("announcements")
+            .update({ status: "failed" })
+            .eq("id", announcementId);
+        }
+      });
     }
 
     await recordAdminAudit({
@@ -1010,11 +1090,15 @@ adminRouter.post("/announcements", requireAdmin, requirePermission("announcement
       action: input.sendNow ? "announcement_published" : "announcement_drafted",
       targetType: "announcement",
       targetId: created.id,
-      afterState: { title: input.title, audience: input.audience, channel: input.channel, delivery },
+      afterState: { title: input.title, audience: input.audience, channel: input.channel, status: initialStatus },
       ipAddress: getClientIp(req),
     });
 
-    res.json({ ok: true, announcement: { ...created, status: input.sendNow ? "sent" : "draft" }, delivery });
+    res.status(needsTelegram ? 202 : 200).json({
+      ok: true,
+      announcement: created,
+      delivery: { queued: needsTelegram, botActive },
+    });
   } catch (err) {
     next(err);
   }
@@ -1075,13 +1159,42 @@ adminRouter.post("/admins", requireAdmin, requireOwner, async (req: any, res, ne
   }
 });
 
+const UpdateAdminBody = z.object({
+  active: z.boolean().optional(),
+  permissions: z.array(z.string()).optional(),
+});
+
 adminRouter.patch("/admins/:id", requireAdmin, requireOwner, async (req: any, res, next) => {
   try {
     const { id } = req.params;
+    const input = UpdateAdminBody.parse(req.body ?? {});
+    const { data: target } = await supabaseAdmin
+      .from("admin_users")
+      .select("id, role, active")
+      .eq("id", id)
+      .maybeSingle();
+    if (!target) return res.status(404).json({ error: "Admin account not found." });
+
+    if (input.active === false) {
+      if (id === req.admin.sub) {
+        return res.status(400).json({ error: "You cannot deactivate your own owner account." });
+      }
+      if (target.role === "owner" && target.active) {
+        const { count: ownerCount } = await supabaseAdmin
+          .from("admin_users")
+          .select("id", { count: "exact", head: true })
+          .eq("role", "owner")
+          .eq("active", true);
+        if ((ownerCount ?? 0) <= 1) {
+          return res.status(400).json({ error: "Cannot deactivate the last active owner account." });
+        }
+      }
+    }
+
     const patch: Record<string, any> = {};
-    if (typeof req.body?.active === "boolean") patch.active = req.body.active;
-    if (Array.isArray(req.body?.permissions)) {
-      patch.permissions = req.body.permissions.filter((p: string) => ADMIN_PERMISSIONS.includes(p));
+    if (typeof input.active === "boolean") patch.active = input.active;
+    if (Array.isArray(input.permissions)) {
+      patch.permissions = input.permissions.filter((p: string) => ADMIN_PERMISSIONS.includes(p));
     }
     const { error } = await supabaseAdmin.from("admin_users").update(patch).eq("id", id);
     if (error) throw error;
@@ -1114,36 +1227,43 @@ adminRouter.get("/audit-logs", requireAdmin, requirePermission("admins"), async 
 });
 
 // ── 11. Platform Settings (Mining / Referral / Rewards / Ads / Branding) ─────
-const ALLOWED_SETTING_KEYS = new Set([
-  "platform_name",
-  "tagline",
-  "bot_username",
-  "maintenance_mode",
-  "maintenance_message",
-  "mining_enabled",
-  "mining_session_hours",
-  "mining_nova_per_claim",
-  "mining_base_rate_multiplier",
-  "games_slots_enabled",
-  "games_dice_enabled",
-  "games_max_daily_slot_spins",
-  "swap_enabled",
-  "swap_hash_to_ton_rate",
-  "welcome_ton",
-  "referral_ton",
-  "referral_nova",
-  "referral_active_days_required",
-  "min_withdraw_ton",
-  "withdraw_required_refs",
-  "withdrawals_enabled",
-  "ads_enabled",
-  "ad_provider",
-  "ad_reward_nova",
-  "ad_daily_cap",
-  "ad_triggers",
-]);
+const SettingsSchema = z.object({
+  platform_name: z.string().trim().min(1).max(60).optional(),
+  tagline: z.string().trim().max(120).optional(),
+  bot_username: z.string().trim().min(3).max(64).regex(/^[A-Za-z0-9_]+$/).optional(),
+  maintenance_mode: z.boolean().optional(),
+  maintenance_message: z.string().trim().max(500).optional(),
+  mining_enabled: z.boolean().optional(),
+  mining_session_hours: z.number().min(1).max(168).finite().optional(),
+  mining_nova_per_claim: z.number().min(0).max(1_000_000).finite().optional(),
+  mining_base_rate_multiplier: z.number().min(0.01).max(100).finite().optional(),
+  games_slots_enabled: z.boolean().optional(),
+  games_dice_enabled: z.boolean().optional(),
+  games_max_daily_slot_spins: z.number().int().min(1).max(500).optional(),
+  swap_enabled: z.boolean().optional(),
+  swap_hash_to_ton_rate: z.number().positive().max(100_000).finite().optional(),
+  welcome_ton: z.number().min(0).max(1000).finite().optional(),
+  referral_ton: z.number().min(0).max(100).finite().optional(),
+  referral_nova: z.number().min(0).max(1_000_000).finite().optional(),
+  referral_active_days_required: z.number().int().min(1).max(31).optional(),
+  min_withdraw_ton: z.number().min(0.01).max(10_000).finite().optional(),
+  withdraw_required_refs: z.number().int().min(0).max(1000).optional(),
+  withdrawals_enabled: z.boolean().optional(),
+  ads_enabled: z.boolean().optional(),
+  ad_provider: z.string().trim().max(60).optional(),
+  ad_reward_nova: z.number().min(0).max(100_000).finite().optional(),
+  ad_daily_cap: z.number().int().min(0).max(100).optional(),
+  ad_triggers: z
+    .object({
+      start_mining: z.boolean().optional(),
+      collect_mining: z.boolean().optional(),
+      spin_slot: z.boolean().optional(),
+      dice_roll: z.boolean().optional(),
+    })
+    .optional(),
+}).strict();
 
-adminRouter.get("/settings", requireAdmin, async (_req, res, next) => {
+adminRouter.get("/settings", requireAdmin, requirePermission("settings"), async (_req, res, next) => {
   try {
     const settings = await getPlatformConfig();
     res.json({
@@ -1151,7 +1271,11 @@ adminRouter.get("/settings", requireAdmin, async (_req, res, next) => {
       env: {
         tonWalletConfigured: Boolean(config.ton.walletAddress),
         tonWalletAddress: config.ton.walletAddress ?? "",
+        toncenterApiKeyConfigured: Boolean(config.ton.toncenterApiKey),
         botConfigured: Boolean(config.bot.token),
+        webhookSecretConfigured: Boolean(config.bot.webhookSecret),
+        bootstrapSecretConfigured: Boolean(getBootstrapSecret()),
+        adPostbackConfigured: Boolean(config.ads.postbackSecret),
         supabaseConnected: !isUsingMockDb,
       },
     });
@@ -1163,10 +1287,7 @@ adminRouter.get("/settings", requireAdmin, async (_req, res, next) => {
 adminRouter.patch("/settings", requireAdmin, requirePermission("settings"), async (req: any, res, next) => {
   try {
     const raw = req.body?.settings ?? req.body ?? {};
-    const filtered: Record<string, any> = {};
-    for (const [k, v] of Object.entries(raw)) {
-      if (ALLOWED_SETTING_KEYS.has(k)) filtered[k] = v;
-    }
+    const filtered = SettingsSchema.parse(raw);
     const before = await getPlatformConfig();
     const updated = await setPlatformConfigValues(
       filtered,

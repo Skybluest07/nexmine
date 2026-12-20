@@ -1,474 +1,576 @@
-import { useState, useEffect, useCallback, useRef } from "react";
-import { useTonConnectUI, useTonAddress } from "@tonconnect/ui-react";
-import {
-  BRAND,
-  MINING,
-  NOVA_POWER_TIERS,
-  REFERRAL_MILESTONES,
-  SWAP,
-  miningPowerFromNova,
-  tierFromNova,
-} from "@novamine/shared";
-import { api } from "./lib/api.js";
-import { authenticate } from "./lib/auth.js";
-import { getTelegramUser } from "./lib/telegram.js";
-import { supabase } from "./lib/supabase.js";
-import { Icon, DiceSvg } from "./components/Icons.jsx";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { TonConnectButton, useTonAddress, useTonConnectUI } from "@tonconnect/ui-react";
+import { DICE, MINING, SLOTS, tierFromNova } from "@novamine/shared";
+import { api, setApiToken } from "./lib/api.js";
+import { getInitData, getTelegramUser } from "./lib/telegram.js";
+import { buildTextCommentPayload, isValidTonAddress } from "./lib/ton.js";
+import { DiceFace, Icon } from "./components/Icons.jsx";
+import { GiftPopup, StreakPopup, SwapModal, WithdrawModal } from "./components/Popups.jsx";
 
-function fmtDuration(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const rem = s % 60;
-  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+const EMBLEM = `${import.meta.env.BASE_URL}images/nexmine-emblem.jpg`;
+
+function fmtNum(v, decimals = 0) {
+  return Number(v ?? 0).toLocaleString(undefined, {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
 }
 
-function fmtDate(iso) {
+function fmtCountdown(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  return [h, m, sec].map((n) => String(n).padStart(2, "0")).join(":");
+}
+
+function fmtShortDate(iso) {
   if (!iso) return "—";
+  return new Date(iso).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+}
+
+function safeOpenUrl(url) {
+  if (!url) return;
   try {
-    return new Date(iso).toLocaleString(undefined, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+    const tg = window.Telegram?.WebApp;
+    if (parsed.hostname === "t.me" && tg?.openTelegramLink) {
+      tg.openTelegramLink(parsed.toString());
+    } else if (tg?.openLink) {
+      tg.openLink(parsed.toString());
+    } else {
+      window.open(parsed.toString(), "_blank", "noopener,noreferrer");
+    }
   } catch {
-    return String(iso).slice(0, 16);
+    // ignore malformed URL
   }
 }
 
-function shortAddr(addr) {
-  if (!addr) return "";
-  return addr.length > 14 ? `${addr.slice(0, 6)}…${addr.slice(-4)}` : addr;
+function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+  }
+  return fallbackCopy(text);
 }
 
-const TX_LABELS = {
-  welcome_bonus: "Welcome bonus",
-  mining_claim: "Mining claim",
-  referral_bonus: "Referral bonus",
-  referral_milestone: "Invite milestone",
-  streak_reward: "Daily check-in",
-  slot_win: "Slot reward",
-  dice_roll: "Daily dice",
-  task_reward: "Task reward",
-  swap_debit: "Swap sent",
-  swap_credit: "Swap received",
-  shop_purchase: "Power upgrade",
-  deposit_ton: "TON deposit",
-  withdraw_debit: "Withdrawal request",
-  withdraw_refund: "Withdrawal refund",
-  ad_reward: "Rewarded ad",
-  admin_adjustment: "Admin adjustment",
-};
+function fallbackCopy(text) {
+  return new Promise((resolve, reject) => {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      ok ? resolve() : reject(new Error("Copy failed"));
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
+function Avatar({ name, url }) {
+  const [broken, setBroken] = useState(false);
+  const initial = String(name || "M").trim().slice(0, 1).toUpperCase();
+  if (url && !broken) {
+    return (
+      <img
+        src={url}
+        alt={name || "Miner"}
+        className="nm-avatar"
+        referrerPolicy="no-referrer"
+        onError={() => setBroken(true)}
+      />
+    );
+  }
+  return <span className="nm-avatar">{initial}</span>;
+}
+
+function describeActivity(item) {
+  const p = item?.payload || {};
+  const label = p.label || p.username || "Miner";
+  switch (item?.type) {
+    case "mine_claim":
+      return `⛏️ ${label} claimed a mining session`;
+    case "buy":
+      return `⚡ ${label} upgraded (${Number(p.ton ?? 0)} TON)`;
+    case "swap":
+      return `🔄 ${label} swapped Hashes → TON`;
+    case "invite":
+      return `👥 New miner joined: ${label}`;
+    case "slot":
+      return `🎰 ${label} won ${Number(p.reward ?? 0)} NXP on Slots`;
+    case "dice":
+      return `🎲 ${label} rolled a ${p.value ?? "?"} (+${Number(p.reward ?? 0)} NXP)`;
+    default:
+      return `✨ ${label} earned rewards`;
+  }
+}
+
+function getSlotEmoji(sym) {
+  return SLOTS.SYMBOL_META?.[sym]?.emoji ?? sym ?? "⚡";
+}
+
+function powerBreakdownFromUser(user) {
+  const basePower = Number(user?.base_mining_power ?? user?.mining_power ?? MINING.DEFAULT_POWER);
+  const purchasedPower = Math.max(0, Number(user?.purchased_mining_power ?? 0));
+  const bonusPower = Math.max(0, Number(user?.bonus_mining_power ?? 0));
+  const total = Number(user?.mining_power ?? MINING.totalPower(basePower, purchasedPower, bonusPower));
+  return { basePower, purchasedPower, bonusPower, total };
+}
 
 export default function App() {
-  const [tab, setTab] = useState("home");
-  const [accountSubTab, setAccountSubTab] = useState("ledger");
-  const [loading, setLoading] = useState(true);
-  const [authError, setAuthError] = useState(null);
-  const [toast, setToast] = useState(null);
-  const toastTimer = useRef(null);
+  const [tonConnectUI] = useTonConnectUI();
+  const connectedAddress = useTonAddress();
 
-  const [user, setUser] = useState(null);
-  const [platformCfg, setPlatformCfg] = useState({
-    platformName: BRAND.NAME,
-    tagline: BRAND.TAGLINE,
-    botUsername: BRAND.BOT_USERNAME,
-    maintenanceMode: false,
-    maintenanceMessage: "",
-    miningEnabled: true,
-    miningSessionHours: 24,
-    miningNovaPerClaim: MINING.NOVA_PER_CLAIM,
-    miningRateMultiplier: 1,
-    slotsEnabled: true,
-    diceEnabled: true,
-    swapEnabled: true,
-    swapHashToTonRate: SWAP.HASH_TO_TON_RATE,
-    withdrawalsEnabled: true,
-    minWithdrawTon: 2.0,
-    withdrawRequiredRefs: 5,
-    welcomeTon: 1.5,
-  });
+  const [bootState, setBootState] = useState("loading"); // loading | ready | error
+  const [bootError, setBootError] = useState("");
+  const [tab, setTab] = useState("home"); // shop | rank | home | team | tasks
+  const [tasksSub, setTasksSub] = useState("games"); // games | tasks | milestones | history
+  const [histSub, setHistSub] = useState("ledger"); // ledger | mining | withdrawals | purchases
 
-  const [miningSession, setMiningSession] = useState(null);
-  const [nowMs, setNowMs] = useState(Date.now());
-  const [miningBusy, setMiningBusy] = useState(false);
-
-  const [announcements, setAnnouncements] = useState([]);
-  const [activity, setActivity] = useState([]);
+  const [me, setMe] = useState(null);
+  const [shopData, setShopData] = useState({ tiers: [], tonWalletAddress: null });
   const [leaderboard, setLeaderboard] = useState([]);
-  const [shopTiers, setShopTiers] = useState([]);
-  const [shopWallet, setShopWallet] = useState("");
-  const [tonVerifyConfigured, setTonVerifyConfigured] = useState(false);
-  const [buyingTierId, setBuyingTierId] = useState(null);
-
-  const [refData, setRefData] = useState({
-    total: 0,
-    qualified: 0,
-    pending: 0,
-    requiredForWithdraw: 5,
-    activeDaysRequired: 10,
-    referralTonBonus: 0.005,
-    list: [],
-  });
-  const [claimedMilestones, setClaimedMilestones] = useState([]);
-
-  const [streakDays, setStreakDays] = useState([]);
+  const [activity, setActivity] = useState([]);
+  const [referrals, setReferrals] = useState(null);
+  const [milestonesClaimed, setMilestonesClaimed] = useState([]);
   const [tasks, setTasks] = useState([]);
-  const [slotsNextAt, setSlotsNextAt] = useState(null);
+  const [streak, setStreak] = useState(null);
+  const [historyData, setHistoryData] = useState({
+    ledger: [],
+    mining: [],
+    withdrawals: [],
+    purchases: [],
+  });
+
+  const [showGift, setShowGift] = useState(false);
+  const [showStreak, setShowStreak] = useState(false);
+  const [showSwap, setShowSwap] = useState(false);
+  const [showWithdraw, setShowWithdraw] = useState(false);
+
+  const [busyAction, setBusyAction] = useState("");
+  const [toastMsg, setToastMsg] = useState(null);
+  const toastTimer = useRef(null);
+  const [nowMs, setNowMs] = useState(Date.now());
+
+  // Slots & Dice local UI animation states
   const [reels, setReels] = useState(["N", "X", "M"]);
   const [spinning, setSpinning] = useState(false);
-  const [diceState, setDiceState] = useState({ todayRolled: false, todayValue: 6, todayReward: null });
+  const [lastSlotWin, setLastSlotWin] = useState(null);
+  const [diceVal, setDiceVal] = useState(6);
   const [rolling, setRolling] = useState(false);
+  const [lastDiceWin, setLastDiceWin] = useState(null);
 
-  const [swapInput, setSwapInput] = useState("");
-  const [swapBusy, setSwapBusy] = useState(false);
+  // Manual tx hash entry fallback in Shop
+  const [manualTxByTier, setManualTxByTier] = useState({});
 
-  const [withdrawAmount, setWithdrawAmount] = useState("");
-  const [withdrawWallet, setWithdrawWallet] = useState("");
-  const [withdrawBusy, setWithdrawBusy] = useState(false);
-
-  const [transactions, setTransactions] = useState([]);
-  const [withdrawals, setWithdrawals] = useState([]);
-  const [purchases, setPurchases] = useState([]);
-  const [showGiftModal, setShowGiftModal] = useState(false);
-
-  const [tonConnectUI] = useTonConnectUI();
-  const tonAddress = useTonAddress();
-
-  const notify = useCallback((message, kind = "info") => {
-    setToast({ message, kind });
+  const toast = useCallback((message, kind = "ok") => {
+    setToastMsg({ message, kind });
     clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), 4000);
+    toastTimer.current = setTimeout(() => setToastMsg(null), 3600);
   }, []);
 
-  const refreshAccountLists = useCallback(async () => {
+  const haptic = useCallback((type = "light") => {
     try {
-      const [txRes, wRes, pRes] = await Promise.all([
+      window.Telegram?.WebApp?.HapticFeedback?.impactOccurred?.(type);
+    } catch {
+      // optional haptic
+    }
+  }, []);
+
+  const loadCore = useCallback(async () => {
+    const [meRes, shopRes, lbRes, actRes] = await Promise.all([
+      api.me(),
+      api.listShopTiers().catch(() => ({ tiers: [], tonWalletAddress: null })),
+      api.leaderboard().catch(() => ({ top: [] })),
+      api.activity().catch(() => ({ items: [] })),
+    ]);
+    setMe(meRes);
+    setShopData(shopRes);
+    setLeaderboard(lbRes?.top ?? []);
+    setActivity(actRes?.items ?? []);
+    if (meRes?.dice?.todayValue) setDiceVal(Number(meRes.dice.todayValue));
+    return meRes;
+  }, []);
+
+  const loadReferrals = useCallback(async () => {
+    try {
+      const [refRes, msRes] = await Promise.all([api.referrals(), api.milestoneClaims()]);
+      setReferrals(refRes);
+      setMilestonesClaimed(msRes?.claimed ?? []);
+    } catch {
+      // silent
+    }
+  }, []);
+
+  const loadTasks = useCallback(async () => {
+    try {
+      const res = await api.tasks();
+      setTasks(res?.tasks ?? []);
+    } catch {
+      // silent
+    }
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const [txRes, mRes, wRes, pRes] = await Promise.all([
         api.transactions(),
+        api.miningHistory(),
         api.withdrawals(),
         api.purchases(),
       ]);
-      setTransactions(txRes?.transactions ?? []);
-      setWithdrawals(wRes?.withdrawals ?? []);
-      setPurchases(pRes?.purchases ?? []);
-    } catch {
-      // ignore background refresh error
-    }
-  }, []);
-
-  const realtimeRef = useRef(null);
-
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setAuthError(null);
-    if (realtimeRef.current && supabase?.removeChannel) {
-      supabase.removeChannel(realtimeRef.current);
-      realtimeRef.current = null;
-    }
-    try {
-      await authenticate();
-      const [meRes, shopRes, refRes, msRes, streakRes, tasksRes, lbRes, actRes] = await Promise.all([
-        api.me(),
-        api.listShopTiers().catch(() => ({ tiers: [], walletAddress: "" })),
-        api.referrals().catch(() => null),
-        api.milestoneClaims().catch(() => ({ claimed: [] })),
-        api.getStreak().catch(() => ({ days: [] })),
-        api.tasks().catch(() => ({ tasks: [] })),
-        api.leaderboard().catch(() => ({ top: [] })),
-        api.activity().catch(() => ({ items: [] })),
-      ]);
-
-      if (meRes?.user) {
-        setUser(meRes.user);
-        if (supabase?.channel) {
-          realtimeRef.current = supabase
-            .channel(`user-updates:${meRes.user.id}`)
-            .on("postgres_changes", { event: "UPDATE", schema: "public", table: "users", filter: `id=eq.${meRes.user.id}` }, (payload) => {
-              if (payload?.new) setUser((prev) => ({ ...prev, ...payload.new }));
-            })
-            .subscribe();
-        }
-      }
-      if (meRes?.config) setPlatformCfg((prev) => ({ ...prev, ...meRes.config }));
-      setMiningSession(meRes?.mining ?? null);
-      setSlotsNextAt(meRes?.slots?.nextAvailableAt ?? null);
-      if (meRes?.dice) {
-        setDiceState({
-          todayRolled: Boolean(meRes.dice.todayRolled),
-          todayValue: meRes.dice.todayValue ?? 6,
-          todayReward: meRes.dice.todayReward ?? null,
-        });
-      }
-      setAnnouncements(meRes?.announcements ?? []);
-      setShopTiers(shopRes?.tiers ?? []);
-      setShopWallet(shopRes?.walletAddress ?? "");
-      setTonVerifyConfigured(Boolean(shopRes?.tonVerificationConfigured));
-      if (refRes) setRefData(refRes);
-      setClaimedMilestones(msRes?.claimed ?? []);
-      setStreakDays(streakRes?.days ?? []);
-      setTasks(tasksRes?.tasks ?? []);
-      setLeaderboard(lbRes?.top ?? []);
-      setActivity(actRes?.items ?? []);
-      refreshAccountLists();
-    } catch (err) {
-      setAuthError(err?.message || "Unable to connect to NEXMINE server.");
-    } finally {
-      setLoading(false);
-    }
-  }, [refreshAccountLists]);
-
-  useEffect(() => {
-    loadAll();
-    return () => {
-      if (realtimeRef.current && supabase?.removeChannel) {
-        supabase.removeChannel(realtimeRef.current);
-        realtimeRef.current = null;
-      }
-    };
-  }, [loadAll]);
-
-  useEffect(() => {
-    const t = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, []);
-
-  useEffect(() => {
-    if (tonAddress && !withdrawWallet) setWithdrawWallet(tonAddress);
-  }, [tonAddress, withdrawWallet]);
-
-  const tgUser = getTelegramUser();
-  const telegramId = user?.telegram_id ?? tgUser?.id ?? null;
-  const referralLink = telegramId
-    ? `https://t.me/${platformCfg.botUsername || BRAND.BOT_USERNAME}/app?startapp=ref_${telegramId}`
-    : "";
-
-  const nova = Number(user?.nova ?? 0);
-  const hashes = Number(user?.hashes ?? 0);
-  const tonBalance = Number(user?.ton_balance ?? 0);
-  const miningPower = Number(user?.mining_power ?? miningPowerFromNova(nova));
-  const currentTier = tierFromNova(nova);
-  const sessionDurationMs = Number(platformCfg.miningSessionHours ?? 24) * 3600 * 1000;
-
-  const claimReadyMs = miningSession?.claimReadyAt ? new Date(miningSession.claimReadyAt).getTime() : 0;
-  const startedMs = miningSession?.startedAt ? new Date(miningSession.startedAt).getTime() : 0;
-  const remainingSec = miningSession ? Math.max(0, Math.ceil((claimReadyMs - nowMs) / 1000)) : 0;
-  const isClaimable = Boolean(miningSession && remainingSec <= 0);
-  const miningProgress = miningSession
-    ? Math.min(1, Math.max(0, (nowMs - startedMs) / Math.max(1, claimReadyMs - startedMs || sessionDurationMs)))
-    : 0;
-
-  const slotsRemainingSec = slotsNextAt
-    ? Math.max(0, Math.ceil((new Date(slotsNextAt).getTime() - nowMs) / 1000))
-    : 0;
-
-  async function handleStartMining() {
-    setMiningBusy(true);
-    try {
-      const res = await api.startMining();
-      setMiningSession({
-        sessionId: res.sessionId,
-        startedAt: res.startedAt,
-        claimReadyAt: res.claimReadyAt,
-        claimable: false,
+      setHistoryData({
+        ledger: txRes?.transactions ?? [],
+        mining: mRes?.sessions ?? [],
+        withdrawals: wRes?.withdrawals ?? [],
+        purchases: pRes?.purchases ?? [],
       });
-      notify("Mining session started.", "success");
+    } catch {
+      // silent
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    const autoPopupTimers = [];
+
+    async function boot() {
+      try {
+        const initData = getInitData();
+        const startParam = window.Telegram?.WebApp?.initDataUnsafe?.start_param ?? null;
+        if (!initData) {
+          throw new Error("Open NEXMINE from @GetNexMineBot inside Telegram.");
+        }
+        const authRes = await api.authTelegram(initData, startParam);
+        setApiToken(authRes.token);
+        if (!alive) return;
+
+        const [meRes, streakRes] = await Promise.all([
+          loadCore(),
+          api.getStreak().catch(() => null),
+        ]);
+        if (!alive) return;
+        setStreak(streakRes);
+        setBootState("ready");
+
+        // Auto-open daily streak popup (1.2s delay), then chain gift popup for new users
+        const giftUnclaimed = !meRes?.user?.gift_claimed;
+        if (streakRes?.canClaimToday) {
+          autoPopupTimers.push(
+            setTimeout(() => {
+              if (alive) setShowStreak(true);
+            }, 1200)
+          );
+        } else if (giftUnclaimed) {
+          autoPopupTimers.push(
+            setTimeout(() => {
+              if (alive) setShowGift(true);
+            }, 900)
+          );
+        }
+      } catch (err) {
+        if (!alive) return;
+        setBootError(err?.message || "Failed to connect to NEXMINE.");
+        setBootState("error");
+      }
+    }
+
+    boot();
+    return () => {
+      alive = false;
+      autoPopupTimers.forEach(clearTimeout);
+      clearTimeout(toastTimer.current);
+    };
+  }, [loadCore]);
+
+  // 1s live clock tick for countdowns & real-time hash counter
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  // Load tab data lazily on switch
+  useEffect(() => {
+    if (bootState !== "ready") return;
+    if (tab === "team") loadReferrals();
+    if (tab === "tasks") {
+      loadTasks();
+      loadReferrals();
+      if (tasksSub === "history") loadHistory();
+    }
+    if (tab === "rank") {
+      api.leaderboard().then((r) => setLeaderboard(r?.top ?? [])).catch(() => {});
+    }
+  }, [bootState, tab, tasksSub, loadReferrals, loadTasks, loadHistory]);
+
+  const user = me?.user;
+  const cfg = me?.config ?? {};
+  const mining = me?.mining ?? null;
+  const swapRate = Number(cfg.swapHashToTonRate ?? 11.5054);
+  const multiplier = Number(cfg.miningRateMultiplier ?? 1);
+  const sessionHours = Number(cfg.miningSessionHours ?? 24);
+  const minWithdrawTon = Number(cfg.minWithdrawTon ?? 2.0);
+  const requiredRefs = Number(cfg.withdrawRequiredRefs ?? me?.referrals?.requiredForWithdraw ?? 5);
+  const qualifiedFriends = Number(me?.referrals?.qualified ?? 0);
+  const botUsername = String(cfg.botUsername || "GetNexMineBot");
+  const tgUser = getTelegramUser();
+
+  const powerInfo = useMemo(() => powerBreakdownFromUser(user), [user]);
+  const tier = useMemo(() => tierFromNova(user?.nova ?? 0), [user?.nova]);
+  const hashesPerSession = useMemo(
+    () =>
+      MINING.hashesPerSession(
+        {
+          basePower: powerInfo.basePower,
+          purchasedPower: powerInfo.purchasedPower,
+          bonusPower: powerInfo.bonusPower,
+        },
+        multiplier,
+        swapRate
+      ),
+    [powerInfo, multiplier, swapRate]
+  );
+
+  const tonPerDay = +(hashesPerSession * swapRate).toFixed(5);
+  const tonPerHour = +(tonPerDay / 24).toFixed(6);
+  const tonPerMonth = +(tonPerDay * 30).toFixed(4);
+  const estTonBalance = +(Number(user?.ton_balance ?? 0) + Number(user?.hashes ?? 0) * swapRate).toFixed(5);
+
+  // Live mining session progress & real-time ticking hash counter
+  const miningTiming = useMemo(() => {
+    if (!mining?.startedAt || !mining?.claimReadyAt) {
+      return { active: false, claimable: false, progress: 0, remainingMs: 0, liveHashes: 0 };
+    }
+    const startMs = new Date(mining.startedAt).getTime();
+    const endMs = new Date(mining.claimReadyAt).getTime();
+    const durationMs = Math.max(1000, endMs - startMs);
+    const elapsedMs = Math.min(durationMs, Math.max(0, nowMs - startMs));
+    const remainingMs = Math.max(0, endMs - nowMs);
+    const progress = elapsedMs / durationMs;
+    const liveHashes = +(hashesPerSession * progress).toFixed(8);
+    return {
+      active: true,
+      claimable: remainingMs === 0,
+      progress,
+      remainingMs,
+      liveHashes,
+    };
+  }, [mining, nowMs, hashesPerSession]);
+
+  const slotNextMs = me?.slots?.nextAvailableAt ? new Date(me.slots.nextAvailableAt).getTime() : 0;
+  const slotCooldownMs = Math.max(0, slotNextMs - nowMs);
+
+  const inviteLink = useMemo(() => {
+    const tgId = user?.telegram_id ?? tgUser?.id ?? "";
+    return `https://t.me/${botUsername}/app?startapp=ref_${tgId}`;
+  }, [botUsername, user?.telegram_id, tgUser?.id]);
+
+  // ── Actions ────────────────────────────────────────────────────────────────
+  async function handleStartMining() {
+    haptic("medium");
+    setBusyAction("mine");
+    try {
+      await api.startMining();
+      toast("Mining session started!", "ok");
+      await loadCore();
     } catch (err) {
-      notify(err.message, "error");
+      toast(err.message, "err");
     } finally {
-      setMiningBusy(false);
+      setBusyAction("");
     }
   }
 
   async function handleClaimMining() {
-    setMiningBusy(true);
+    haptic("heavy");
+    setBusyAction("mine");
     try {
       const res = await api.claimMining();
-      setMiningSession(null);
-      setUser((prev) => ({
-        ...prev,
-        hashes: res.hashes,
-        nova: res.nova,
-        mining_power: res.miningPower ?? prev?.mining_power,
-      }));
-      notify(`Claimed +${Number(res.hashesEarned).toFixed(6)} hashes and +${res.novaEarned} NXP.`, "success");
-      refreshAccountLists();
+      toast(`Claimed +${Number(res.hashes_earned ?? 0).toFixed(6)} H & +${res.nova_earned ?? 0} NXP!`, "gold");
+      await loadCore();
     } catch (err) {
-      notify(err.message, "error");
+      toast(err.message, "err");
     } finally {
-      setMiningBusy(false);
+      setBusyAction("");
     }
   }
 
-  async function handleSwap(e) {
-    e.preventDefault();
-    const val = parseFloat(swapInput);
-    if (!(val > 0)) return notify("Enter a valid hash amount.", "error");
-    setSwapBusy(true);
-    try {
-      const res = await api.swap(val);
-      setUser((prev) => ({ ...prev, hashes: res.hashes, ton_balance: res.tonBalance }));
-      setSwapInput("");
-      notify(`Swapped ${val.toFixed(6)} hashes for ${Number(res.tonReceived).toFixed(6)} TON.`, "success");
-      refreshAccountLists();
-    } catch (err) {
-      notify(err.message, "error");
-    } finally {
-      setSwapBusy(false);
-    }
+  async function handleSwap(amountHashes) {
+    const res = await api.swap(amountHashes);
+    toast(`Swapped for +${Number(res.ton_out ?? 0).toFixed(6)} TON!`, "ok");
+    await loadCore();
   }
 
-  async function handleBuyTier(tier) {
-    if (buyingTierId) return;
-    if (!tonAddress) {
-      try {
-        await tonConnectUI.connectWallet();
-      } catch {
-        notify("Wallet connection cancelled.", "info");
-      }
-      return;
-    }
-    if (!shopWallet) {
-      notify("Platform TON receiving wallet is not configured yet.", "error");
-      return;
-    }
-    setBuyingTierId(tier.id);
-    try {
-      const nanotons = BigInt(Math.round(Number(tier.priceTon) * 1_000_000_000)).toString();
-      const tx = await tonConnectUI.sendTransaction({
-        validUntil: Math.floor(Date.now() / 1000) + 300,
-        messages: [
-          {
-            address: shopWallet,
-            amount: nanotons,
-            payload: btoa(`nexmine:${tier.id}:${user?.id ?? ""}`),
-          },
-        ],
-      });
-      const res = await api.buyShopTier(tier.id, tx.boc);
-      notify(
-        res.verificationStatus === "verified"
-          ? `Purchase verified and ${tier.label} applied.`
-          : "Payment recorded and queued for verification.",
-        res.verificationStatus === "verified" ? "success" : "info"
-      );
-      refreshAccountLists();
-    } catch (err) {
-      if (!String(err?.message).toLowerCase().includes("cancel")) {
-        notify(err?.message || "Payment submission failed.", "error");
-      }
-    } finally {
-      setBuyingTierId(null);
-    }
+  async function handleWithdraw(amount, walletAddress) {
+    await api.requestWithdraw(amount, walletAddress);
+    toast("Withdrawal request submitted for admin review.", "gold");
+    await Promise.all([loadCore(), loadHistory()]);
   }
 
-  async function handleSpin() {
-    if (spinning || slotsRemainingSec > 0) return;
+  async function handleClaimGift() {
+    await api.claimGift();
+    await loadCore();
+  }
+
+  async function handleClaimStreak(day) {
+    const res = await api.claimStreak(day);
+    const updated = await api.getStreak().catch(() => streak);
+    setStreak(updated);
+    await loadCore();
+    return res;
+  }
+
+  async function handleSpinSlots() {
+    if (spinning || slotCooldownMs > 0) return;
+    haptic("medium");
     setSpinning(true);
+    setLastSlotWin(null);
+    const ticker = setInterval(() => {
+      const pool = SLOTS.SYMBOLS;
+      setReels([
+        pool[Math.floor(Math.random() * pool.length)],
+        pool[Math.floor(Math.random() * pool.length)],
+        pool[Math.floor(Math.random() * pool.length)],
+      ]);
+    }, 90);
     try {
       const res = await api.spinSlots();
+      await new Promise((r) => setTimeout(r, 950));
+      clearInterval(ticker);
       setReels(res.reels ?? ["N", "X", "M"]);
-      setSlotsNextAt(res.nextAvailableAt ?? null);
-      if (res.nova != null) setUser((prev) => ({ ...prev, nova: res.nova }));
-      notify(res.reward > 0 ? `Won +${res.reward} NXP.` : "No match this spin. Try again after cooldown.", res.reward > 0 ? "success" : "info");
-      refreshAccountLists();
+      setLastSlotWin(Number(res.reward ?? 0));
+      if (Number(res.reward ?? 0) > 0) {
+        toast(`Slots win: +${res.reward} NXP!`, "gold");
+      } else {
+        toast("No match this spin. Try again after cooldown!", "ok");
+      }
+      await loadCore();
     } catch (err) {
-      notify(err.message, "error");
+      clearInterval(ticker);
+      toast(err.message, "err");
     } finally {
       setSpinning(false);
     }
   }
 
   async function handleRollDice() {
-    if (rolling || diceState.todayRolled) return;
+    if (rolling || me?.dice?.todayRolled) return;
+    haptic("medium");
     setRolling(true);
+    setLastDiceWin(null);
     try {
       const res = await api.rollDice();
-      setDiceState({ todayRolled: true, todayValue: res.value, todayReward: res.reward });
-      if (res.nova != null) setUser((prev) => ({ ...prev, nova: res.nova }));
-      notify(`Rolled ${res.value} and earned +${res.reward} NXP.`, "success");
-      refreshAccountLists();
+      await new Promise((r) => setTimeout(r, 900));
+      setDiceVal(Number(res.value ?? 6));
+      setLastDiceWin(Number(res.reward ?? 0));
+      toast(`Rolled ${res.value}! +${res.reward} NXP`, "gold");
+      await loadCore();
     } catch (err) {
-      notify(err.message, "error");
+      toast(err.message, "err");
     } finally {
       setRolling(false);
     }
   }
 
-  async function handleClaimStreak(day) {
+  async function handleTaskClick(t) {
+    if (t.url) safeOpenUrl(t.url);
+    if (t.completed) return;
+    setBusyAction(`task:${t.id}`);
     try {
-      const res = await api.claimStreak(day);
-      setStreakDays((prev) => prev.map((d) => (d.day === day ? { ...d, claimed: true } : d)));
-      setUser((prev) => ({ ...prev, nova: res.new_nova, ton_balance: res.new_ton_balance }));
-      notify(
-        res.ton > 0 ? `Day ${day} claimed: +${res.ton} TON.` : `Day ${day} claimed: +${res.nova} NXP.`,
-        "success"
-      );
-      refreshAccountLists();
+      const res = await api.claimTask(t.id);
+      toast(`Task completed: +${res.reward ?? t.reward} NXP!`, "gold");
+      await Promise.all([loadTasks(), loadCore()]);
     } catch (err) {
-      notify(err.message, "error");
-    }
-  }
-
-  async function handleClaimTask(task) {
-    if (task.done) return;
-    if (task.url && task.action !== "Claim" && typeof window !== "undefined") {
-      try {
-        window.Telegram?.WebApp?.openLink?.(task.url);
-      } catch {
-        // ignore outside Telegram
-      }
-    }
-    try {
-      const res = await api.claimTask(task.id);
-      setTasks((prev) => prev.map((t) => (t.id === task.id ? { ...t, done: true } : t)));
-      if (res.nova != null) setUser((prev) => ({ ...prev, nova: res.nova }));
-      notify(`Task completed: +${res.reward} NXP.`, "success");
-      refreshAccountLists();
-    } catch (err) {
-      notify(err.message, "error");
+      toast(err.message, "err");
+    } finally {
+      setBusyAction("");
     }
   }
 
   async function handleClaimMilestone(count) {
+    setBusyAction(`ms:${count}`);
     try {
       const res = await api.claimMilestone(count);
-      setClaimedMilestones((prev) => [...prev, count]);
-      setUser((prev) => ({ ...prev, nova: res.new_nova }));
-      notify(`Milestone claimed: +${res.nova_awarded} NXP.`, "success");
-      refreshAccountLists();
+      toast(`Milestone claimed: +${res.nova_awarded} NXP!`, "gold");
+      await Promise.all([loadReferrals(), loadCore()]);
     } catch (err) {
-      notify(err.message, "error");
-    }
-  }
-
-  async function handleWithdraw(e) {
-    e.preventDefault();
-    const amount = parseFloat(withdrawAmount);
-    if (!(amount > 0)) return notify("Enter a valid withdrawal amount.", "error");
-    if (!withdrawWallet.trim()) return notify("Enter your TON wallet address.", "error");
-    setWithdrawBusy(true);
-    try {
-      const res = await api.requestWithdraw(amount, withdrawWallet.trim());
-      setUser((prev) => ({ ...prev, ton_balance: res.newTonBalance }));
-      setWithdrawAmount("");
-      notify("Withdrawal request submitted for manual review.", "success");
-      refreshAccountLists();
-    } catch (err) {
-      notify(err.message, "error");
+      toast(err.message, "err");
     } finally {
-      setWithdrawBusy(false);
+      setBusyAction("");
     }
   }
 
-  async function handleClaimWelcomeGift() {
+  async function handleBuyTier(tierItem) {
+    const dest = shopData?.tonWalletAddress;
+    if (!dest || !isValidTonAddress(dest)) {
+      toast("Platform TON wallet is not configured yet.", "err");
+      return;
+    }
+    if (!connectedAddress) {
+      toast("Please connect your TON wallet first.", "gold");
+      try {
+        await tonConnectUI.openModal();
+      } catch {
+        // ignore modal close
+      }
+      return;
+    }
+    setBusyAction(`buy:${tierItem.id}`);
     try {
-      await api.claimGift();
-      setUser((prev) => ({ ...prev, gift_claimed: true }));
-      setShowGiftModal(false);
-      notify("Welcome bonus acknowledged.", "success");
+      const comment = `nexmine:${tierItem.id}:${user.id}`;
+      const payload = buildTextCommentPayload(comment);
+      const nanoton = String(Math.round(Number(tierItem.priceTon) * 1e9));
+      const tx = await tonConnectUI.sendTransaction({
+        validUntil: Math.floor(Date.now() / 1000) + 600,
+        messages: [
+          {
+            address: dest,
+            amount: nanoton,
+            payload,
+          },
+        ],
+      });
+      const res = await api.buyShopTier(tierItem.id, tx.boc);
+      toast(
+        res.status === "confirmed"
+          ? `Upgrade activated! +${fmtNum(tierItem.novaPower)} Power`
+          : "Payment submitted and awaiting on-chain verification.",
+        res.status === "confirmed" ? "gold" : "ok"
+      );
+      await loadCore();
     } catch (err) {
-      notify(err.message, "error");
+      toast(err?.message || "Transaction cancelled or failed.", "err");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleManualTxSubmit(tierItem) {
+    const txHash = String(manualTxByTier[tierItem.id] || "").trim();
+    if (txHash.length < 16) {
+      toast("Paste a valid TON transaction hash.", "err");
+      return;
+    }
+    setBusyAction(`manual:${tierItem.id}`);
+    try {
+      const res = await api.buyShopTier(tierItem.id, txHash);
+      toast(
+        res.status === "confirmed"
+          ? `Verified! +${fmtNum(tierItem.novaPower)} Power`
+          : "Submitted for verification review.",
+        res.status === "confirmed" ? "gold" : "ok"
+      );
+      setManualTxByTier((prev) => ({ ...prev, [tierItem.id]: "" }));
+      await loadCore();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      setBusyAction("");
     }
   }
 
@@ -476,759 +578,990 @@ export default function App() {
     const nextMuted = !user?.notifications_muted;
     try {
       await api.updatePreferences(nextMuted);
-      setUser((prev) => ({ ...prev, notifications_muted: nextMuted }));
-      notify(nextMuted ? "Telegram broadcasts muted." : "Telegram broadcasts enabled.", "info");
+      setMe((prev) => (prev ? { ...prev, user: { ...prev.user, notifications_muted: nextMuted } } : prev));
+      toast(nextMuted ? "Broadcast notifications muted." : "Broadcast notifications enabled.", "ok");
     } catch (err) {
-      notify(err.message, "error");
+      toast(err.message, "err");
     }
   }
 
-  function copyLink() {
-    if (!referralLink) return;
-    navigator.clipboard?.writeText(referralLink).then(
-      () => notify("Referral link copied.", "success"),
-      () => notify("Select and copy the link manually.", "info")
-    );
+  function handleCloseStreak() {
+    setShowStreak(false);
+    if (user && !user.gift_claimed) {
+      setTimeout(() => setShowGift(true), 250);
+    }
   }
 
-  const navTabs = [
-    { id: "home", label: "Home", icon: "home" },
-    { id: "mine", label: "Mine", icon: "mine" },
-    { id: "friends", label: "Friends", icon: "friends" },
-    { id: "rewards", label: "Rewards", icon: "rewards" },
-    { id: "account", label: "Account", icon: "account" },
-  ];
-
-  const swapPreviewTon =
-    parseFloat(swapInput) > 0
-      ? (parseFloat(swapInput) * Number(platformCfg.swapHashToTonRate)).toFixed(6)
-      : "0.000000";
-
-  if (loading) {
-    return (
-      <div className="nm-shell" style={{ alignItems: "center", justifyContent: "center", padding: 24 }}>
-        <img
-          src="/images/nexmine-emblem.jpg"
-          alt="NEXMINE"
-          referrerPolicy="no-referrer"
-          style={{ width: 52, height: 52, borderRadius: 12, marginBottom: 16, border: "1px solid #232B3A" }}
-        />
-        <div className="nm-h2">Loading NEXMINE</div>
-        <div className="nm-muted" style={{ marginTop: 6 }}>Verifying session and economy state</div>
-      </div>
-    );
+  function handleShareInvite() {
+    const msg = encodeURIComponent(`Join me on NEXMINE — Mine. Earn. Grow. Start your daily mining session now!`);
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(inviteLink)}&text=${msg}`;
+    safeOpenUrl(shareUrl);
   }
 
-  if (authError) {
+  function handleCopyInvite() {
+    copyText(inviteLink)
+      .then(() => toast("Invite link copied!", "ok"))
+      .catch(() => toast("Could not copy link.", "err"));
+  }
+
+  // ── Loading / Error splash ─────────────────────────────────────────────────
+  if (bootState === "loading") {
     return (
-      <div className="nm-shell" style={{ alignItems: "center", justifyContent: "center", padding: 24, textAlign: "center" }}>
-        <div className="nm-surface" style={{ maxWidth: 420, width: "100%" }}>
-          <div className="nm-h2" style={{ marginBottom: 8 }}>Unable to sign in</div>
-          <p className="nm-muted" style={{ marginBottom: 16 }}>{authError}</p>
-          <button className="nm-btn-primary" style={{ width: "100%" }} onClick={loadAll}>
-            Retry Connection
-          </button>
+      <div className="nm-outer">
+        <div className="nm-shell">
+          <div className="nm-grid-bg" />
+          <div className="nm-splash">
+            <img src={EMBLEM} alt="NEXMINE" referrerPolicy="no-referrer" />
+            <div style={{ fontFamily: "var(--font-display)", fontSize: 22, fontWeight: 800, color: "var(--gold)", letterSpacing: "0.14em" }}>
+              NEXMINE
+            </div>
+            <div className="nm-muted" style={{ fontSize: 13 }}>Initializing mining core...</div>
+          </div>
         </div>
       </div>
     );
   }
+
+  if (bootState === "error") {
+    return (
+      <div className="nm-outer">
+        <div className="nm-shell">
+          <div className="nm-grid-bg" />
+          <div className="nm-splash">
+            <img src={EMBLEM} alt="NEXMINE" referrerPolicy="no-referrer" />
+            <div style={{ fontFamily: "var(--font-display)", fontSize: 18, color: "var(--red)" }}>
+              Connection Error
+            </div>
+            <p className="nm-muted" style={{ fontSize: 13.5, maxWidth: 300, margin: 0 }}>{bootError}</p>
+            <button type="button" className="nm-btn nm-btn-gold" onClick={() => window.location.reload()}>
+              Retry
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const pinnedAnnouncements = (me?.announcements ?? []).filter((a) => a.pinned);
+  const tickerItems = leaderboard.slice(0, 12);
 
   return (
-    <div className="nm-shell">
-      {toast && (
-        <div className={`nm-toast ${toast.kind}`} role="status" aria-live="polite">
-          {toast.message}
-        </div>
-      )}
+    <div className="nm-outer">
+      <div className="nm-shell">
+        <div className="nm-grid-bg" />
+        <div className="nm-scanline" />
 
-      {/* Top Bar Contract: Brand Wordmark | 5 concise nav links | 1 primary action */}
-      <header className="nm-topbar">
-        <a href="#home" onClick={(e) => { e.preventDefault(); setTab("home"); }} className="nm-brand">
-          <img src="/images/nexmine-emblem.jpg" alt="" referrerPolicy="no-referrer" />
-          <span>{platformCfg.platformName || BRAND.NAME}</span>
-        </a>
-
-        <nav className="nm-desktop-nav" aria-label="Primary">
-          {navTabs.map((n) => (
+        {/* ── Sticky Top Header (No Admin link anywhere) ─────────────────── */}
+        <header className="nm-header">
+          <div className="nm-brand">
+            <img src={EMBLEM} alt="NEXMINE" referrerPolicy="no-referrer" />
+            <div className="nm-brand-text">
+              <span className="nm-brand-name">{cfg.platformName || "NEXMINE"}</span>
+              <span className="nm-brand-tag">{cfg.tagline || "Mine. Earn. Grow."}</span>
+            </div>
+          </div>
+          <div className="nm-header-actions">
+            <span className="nm-pill nm-pill-gold">⚡ {fmtNum(user?.nova ?? 0)} NXP</span>
             <button
-              key={n.id}
-              className={tab === n.id ? "active" : ""}
-              onClick={() => setTab(n.id)}
+              type="button"
+              className="nm-pill-btn"
+              onClick={() => setShowWithdraw(true)}
             >
-              {n.label}
+              Withdraw
             </button>
-          ))}
-        </nav>
+            <button
+              type="button"
+              className={`nm-icon-btn ${tab === "tasks" && tasksSub === "history" ? "active" : ""}`}
+              aria-label="Account & History"
+              onClick={() => {
+                setTab("tasks");
+                setTasksSub("history");
+              }}
+            >
+              <Icon name="history" size={16} />
+            </button>
+          </div>
+        </header>
 
-        <button
-          className="nm-btn-secondary"
-          onClick={() => (tonAddress ? setTab("account") : tonConnectUI.connectWallet().catch(() => {}))}
-        >
-          <Icon name="wallet" size={15} />
-          <span>{tonAddress ? shortAddr(tonAddress) : "Connect Wallet"}</span>
-        </button>
-      </header>
-
-      <main className="nm-main">
-        {platformCfg.maintenanceMode && (
-          <div className="nm-surface" style={{ marginBottom: 16, borderColor: "var(--amber)" }}>
-            <div style={{ fontWeight: 600, color: "var(--amber)", marginBottom: 4 }}>Scheduled Maintenance</div>
-            <div className="nm-muted">{platformCfg.maintenanceMessage || "Actions are temporarily paused."}</div>
+        {/* ── Toast ──────────────────────────────────────────────────────── */}
+        {toastMsg && (
+          <div className={`nm-toast ${toastMsg.kind}`} role="status">
+            {toastMsg.message}
           </div>
         )}
 
-        {/* ── TAB 1: HOME ──────────────────────────────────────────────── */}
-        {tab === "home" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <section className="nm-hero">
-              <img
-                className="nm-hero-img"
-                src="/images/nexmine-hero.jpg"
-                alt="NEXMINE brushed obsidian and gold mineral core"
-                referrerPolicy="no-referrer"
-              />
-              <div className="nm-hero-scrim" />
-              <div className="nm-hero-content">
-                <div className="nm-muted" style={{ color: "var(--text)", opacity: 0.8 }}>
-                  {currentTier.label} tier · {miningPower.toLocaleString()} mining power
+        {/* ── Main Content ───────────────────────────────────────────────── */}
+        <main className="nm-main">
+          {cfg.maintenanceMode && (
+            <div className="nm-banner warn">
+              <strong>Maintenance:</strong> {cfg.maintenanceMessage || "Platform is undergoing scheduled maintenance."}
+            </div>
+          )}
+
+          {pinnedAnnouncements.map((a) => (
+            <div key={a.id} className="nm-banner">
+              <strong className="nm-gold">{a.title}:</strong> {a.body}
+            </div>
+          ))}
+
+          {/* ══════════════════ TAB: HOME (NEX) ══════════════════════════ */}
+          {tab === "home" && (
+            <>
+              {user && !user.gift_claimed && (
+                <div className="nm-banner gift" onClick={() => setShowGift(true)}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                    <span style={{ fontSize: 28 }}>🎁</span>
+                    <div>
+                      <div style={{ fontFamily: "var(--font-display)", fontSize: 11.5, color: "var(--gold)" }}>
+                        WELCOME GIFT READY
+                      </div>
+                      <div className="nm-muted" style={{ fontSize: 12.5 }}>
+                        Tap to open your {Number(cfg.welcomeTon ?? 1.5).toFixed(2)} TON starter gift!
+                      </div>
+                    </div>
+                  </div>
+                  <span className="nm-btn nm-btn-gold nm-btn-sm">OPEN</span>
                 </div>
-                <h1 className="nm-h1">{platformCfg.tagline || BRAND.TAGLINE}</h1>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 4 }}>
-                  <button className="nm-btn-primary" onClick={() => setTab("mine")}>
-                    <Icon name="mine" size={16} />
-                    <span>{!miningSession ? "Start Mining" : isClaimable ? "Claim Rewards" : "View Session"}</span>
+              )}
+
+              {/* 270px Rotating Circular NEX Mining Core */}
+              <div className="nm-core-wrap">
+                <div className="nm-core-outer">
+                  <div
+                    className={`nm-core-ring-conic ${
+                      miningTiming.claimable ? "claimable" : miningTiming.active ? "" : "idle"
+                    }`}
+                  />
+                  <div className="nm-core-ring-mask" />
+                  <div className="nm-core-pulse-ring" />
+                  <div className="nm-core-inner">
+                    <div className="nm-tier-badge">
+                      <span>{tier.emoji}</span>
+                      <span>{tier.label}</span>
+                    </div>
+                    <div className="nm-dim" style={{ fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase" }}>
+                      TON Balance
+                    </div>
+                    <div className="nm-core-ton">{Number(user?.ton_balance ?? 0).toFixed(5)}</div>
+                    <div className="nm-core-rate">
+                      +{hashesPerSession.toFixed(6)} H / {sessionHours}h
+                    </div>
+                    <div className="nm-core-meta">
+                      <div>
+                        <span>Power</span>
+                        <strong className="nm-gold">{fmtNum(powerInfo.total)}</strong>
+                      </div>
+                      <div>
+                        <span>Referrals</span>
+                        <strong className="nm-green">{qualifiedFriends} / {requiredRefs}</strong>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* NXP Balance + 1H / 1D / 30D Earning Rate Cards + Quick Actions */}
+              <div className="nm-card nm-card-gold">
+                <div className="nm-row" style={{ marginBottom: 10 }}>
+                  <div>
+                    <div className="nm-stat-label">NXP Balance</div>
+                    <div className="nm-mono nm-gold" style={{ fontSize: 22, fontWeight: 700 }}>
+                      {fmtNum(user?.nova ?? 0)} NXP
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div className="nm-stat-label">Est. Total Value</div>
+                    <div className="nm-mono nm-green" style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      ≈ {estTonBalance.toFixed(4)} TON
+                    </div>
+                  </div>
+                </div>
+
+                <div className="nm-grid-3" style={{ marginBottom: 10 }}>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">1H Rate</div>
+                    <div className="nm-stat-val nm-green">+{tonPerHour.toFixed(5)}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">1D Rate</div>
+                    <div className="nm-stat-val nm-gold">+{tonPerDay.toFixed(4)}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">30D Est</div>
+                    <div className="nm-stat-val">+{tonPerMonth.toFixed(3)}</div>
+                  </div>
+                </div>
+
+                <div className="nm-grid-2">
+                  <button type="button" className="nm-btn nm-btn-outline-gold nm-btn-sm" onClick={() => setTab("shop")}>
+                    <Icon name="zap" size={14} /> Add Power
                   </button>
-                  <button className="nm-btn-secondary" onClick={() => setTab("rewards")}>
-                    Daily Rewards
+                  <button
+                    type="button"
+                    className="nm-btn nm-btn-sm"
+                    onClick={() => {
+                      setTab("tasks");
+                      setTasksSub("tasks");
+                    }}
+                  >
+                    <Icon name="tasks" size={14} /> Free NXP
                   </button>
                 </div>
               </div>
-            </section>
 
-            {/* Balance Strip (Tabular Numerals) */}
-            <section className="nm-kpi-strip">
-              <div className="nm-surface">
-                <div className="nm-muted">TON Balance</div>
-                <div className="nm-kpi-val">{tonBalance.toFixed(5)} TON</div>
-              </div>
-              <div className="nm-surface">
-                <div className="nm-muted">NXP Points</div>
-                <div className="nm-kpi-val">{nova.toLocaleString()} NXP</div>
-              </div>
-              <div className="nm-surface">
-                <div className="nm-muted">Mined Hashes</div>
-                <div className="nm-kpi-val">{hashes.toFixed(6)}</div>
-              </div>
-            </section>
-
-            {user?.gift_claimed === false && (
-              <section className="nm-surface" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, borderColor: "rgba(212,168,83,0.45)" }}>
-                <div>
-                  <div style={{ fontWeight: 600 }}>Welcome Bonus Ready</div>
-                  <div className="nm-muted">+{platformCfg.welcomeTon} TON credited on signup</div>
-                </div>
-                <button className="nm-btn-primary" onClick={() => setShowGiftModal(true)}>View Bonus</button>
-              </section>
-            )}
-
-            <div className="nm-grid-2">
-              <section className="nm-surface">
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-                  <h2 className="nm-h2">Mining Status</h2>
-                  <span className="nm-muted nm-mono">
-                    {!miningSession ? "Idle" : isClaimable ? "Ready" : fmtDuration(remainingSec)}
+              {/* HASHES MINED Card + Live Counter + Start/Claim + Swap */}
+              <div className="nm-card nm-card-green">
+                <div className="nm-row" style={{ marginBottom: 6 }}>
+                  <span className="nm-card-title" style={{ margin: 0, color: "var(--green)" }}>
+                    Hashes Mined
+                  </span>
+                  <span className="nm-mono nm-gold" style={{ fontSize: 11.5 }}>
+                    {miningTiming.active
+                      ? miningTiming.claimable
+                        ? "READY TO CLAIM"
+                        : fmtCountdown(miningTiming.remainingMs)
+                      : "IDLE"}
                   </span>
                 </div>
-                <div style={{ height: 6, background: "var(--bg)", borderRadius: 4, overflow: "hidden", marginBottom: 12 }}>
-                  <div style={{ width: `${Math.round(miningProgress * 100)}%`, height: "100%", background: isClaimable ? "var(--green)" : "var(--accent)", transition: "width 0.3s" }} />
-                </div>
-                <div className="nm-muted" style={{ marginBottom: 14 }}>
-                  Session duration: {platformCfg.miningSessionHours}h · Estimated yield: {MINING.hashesPerSession(miningPower, platformCfg.miningRateMultiplier).toFixed(6)} hashes + {platformCfg.miningNovaPerClaim} NXP
-                </div>
-                <button
-                  className="nm-btn-primary"
-                  style={{ width: "100%" }}
-                  disabled={miningBusy || (miningSession && !isClaimable) || !platformCfg.miningEnabled}
-                  onClick={!miningSession ? handleStartMining : handleClaimMining}
-                >
-                  {miningBusy ? "Processing…" : !miningSession ? "Start Session" : isClaimable ? "Claim Rewards" : `Next claim in ${fmtDuration(remainingSec)}`}
-                </button>
-              </section>
 
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 8 }}>Recent Activity</h2>
-                {activity.length === 0 ? (
-                  <div className="nm-muted">Platform activity will appear here as miners claim rewards and invite friends.</div>
-                ) : (
-                  activity.slice(0, 5).map((a) => (
-                    <div className="nm-row" key={a.id}>
-                      <div>
-                        <div style={{ fontSize: 13, fontWeight: 500, textTransform: "capitalize" }}>{a.type}</div>
-                        <div className="nm-muted">{fmtDate(a.created_at)}</div>
-                      </div>
-                      <div className="nm-mono" style={{ fontSize: 12, color: "var(--accent)" }}>
-                        {a.payload?.hashes ? `+${Number(a.payload.hashes).toFixed(5)} Hz` : a.payload?.reward ? `+${a.payload.reward} NXP` : a.payload?.ton ? `${Number(a.payload.ton).toFixed(4)} TON` : a.payload?.label || ""}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </section>
-            </div>
-
-            {announcements.length > 0 && (
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 8 }}>Announcements</h2>
-                {announcements.map((ann) => (
-                  <div className="nm-row" key={ann.id} style={{ alignItems: "flex-start" }}>
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: 14 }}>{ann.title}</div>
-                      <div className="nm-muted" style={{ marginTop: 2 }}>{ann.body}</div>
-                      <div className="nm-muted" style={{ fontSize: 11, marginTop: 4 }}>{fmtDate(ann.sent_at || ann.created_at)}</div>
-                    </div>
-                  </div>
-                ))}
-              </section>
-            )}
-          </div>
-        )}
-
-        {/* ── TAB 2: MINE ──────────────────────────────────────────────── */}
-        {tab === "mine" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="nm-grid-2">
-              <section className="nm-surface" style={{ textAlign: "center" }}>
-                <div className="nm-muted" style={{ marginBottom: 16 }}>
-                  {currentTier.label} · {miningPower.toLocaleString()} power
+                <div className="nm-mono" style={{ fontSize: 22, fontWeight: 700, color: "var(--text)", marginBottom: 4 }}>
+                  {(Number(user?.hashes ?? 0) + (miningTiming.active ? miningTiming.liveHashes : 0)).toFixed(8)}{" "}
+                  <span className="nm-green" style={{ fontSize: 13 }}>H</span>
                 </div>
-                <div style={{ position: "relative", width: 184, height: 184, margin: "0 auto 18px" }}>
-                  <svg width="184" height="184" viewBox="0 0 184 184">
-                    <circle cx="92" cy="92" r="80" fill="none" stroke="#232B3A" strokeWidth="8" />
-                    <circle
-                      cx="92"
-                      cy="92"
-                      r="80"
-                      fill="none"
-                      stroke={isClaimable ? "#2FA86E" : "#D4A853"}
-                      strokeWidth="8"
-                      strokeLinecap="round"
-                      strokeDasharray={2 * Math.PI * 80}
-                      strokeDashoffset={2 * Math.PI * 80 * (1 - miningProgress)}
-                      transform="rotate(-90 92 92)"
-                    />
-                  </svg>
-                  <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
-                    <div className="nm-mono" style={{ fontSize: 22, fontWeight: 600 }}>
-                      {!miningSession ? "Ready" : isClaimable ? "Claimable" : fmtDuration(remainingSec)}
-                    </div>
-                    <div className="nm-muted">{Math.round(miningProgress * 100)}% complete</div>
-                  </div>
+                <div className="nm-muted" style={{ fontSize: 12, marginBottom: 10 }}>
+                  Wallet: <span className="nm-mono">{Number(user?.hashes ?? 0).toFixed(8)} H</span>
+                  {miningTiming.active && (
+                    <>
+                      {" · "}Session:{" "}
+                      <span className="nm-mono nm-green">+{miningTiming.liveHashes.toFixed(8)} H</span>
+                    </>
+                  )}
                 </div>
-                <button
-                  className="nm-btn-primary"
-                  style={{ width: "100%", maxWidth: 280 }}
-                  disabled={miningBusy || (miningSession && !isClaimable) || !platformCfg.miningEnabled}
-                  onClick={!miningSession ? handleStartMining : handleClaimMining}
-                >
-                  {miningBusy ? "Processing…" : !miningSession ? "Start Mining Session" : isClaimable ? "Claim Rewards" : "Mining in Progress"}
-                </button>
-              </section>
 
-              {/* Hash -> TON Swap */}
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 4 }}>Swap Hashes to TON</h2>
-                <div className="nm-muted" style={{ marginBottom: 14 }}>
-                  Rate: 1 Hash = <span className="nm-mono">{platformCfg.swapHashToTonRate}</span> TON
+                <div className="nm-progress" style={{ marginBottom: 12 }}>
+                  <div
+                    className="nm-progress-fill"
+                    style={{ width: `${Math.round((miningTiming.active ? miningTiming.progress : 0) * 100)}%` }}
+                  />
                 </div>
-                <form onSubmit={handleSwap} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, marginBottom: 6 }} className="nm-muted">
-                      <span>Hashes to convert</span>
-                      <button
-                        type="button"
-                        onClick={() => setSwapInput(hashes.toFixed(8))}
-                        style={{ background: "none", border: "none", color: "var(--accent)", cursor: "pointer", fontWeight: 600 }}
-                      >
-                        Use max ({hashes.toFixed(6)})
-                      </button>
-                    </div>
-                    <input
-                      className="nm-input nm-mono"
-                      type="number"
-                      step="any"
-                      min="0"
-                      placeholder="0.000000"
-                      value={swapInput}
-                      onChange={(e) => setSwapInput(e.target.value)}
-                    />
-                  </div>
-                  <div className="nm-row" style={{ padding: "8px 0" }}>
-                    <span className="nm-muted">Estimated TON</span>
-                    <span className="nm-mono" style={{ color: "var(--green)", fontWeight: 600 }}>{swapPreviewTon} TON</span>
-                  </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {!miningTiming.active ? (
+                    <button
+                      type="button"
+                      className="nm-btn nm-btn-green nm-btn-full"
+                      disabled={busyAction === "mine" || !cfg.miningEnabled || cfg.maintenanceMode}
+                      onClick={handleStartMining}
+                    >
+                      {busyAction === "mine" ? "Starting..." : "Start Mining Session"}
+                    </button>
+                  ) : miningTiming.claimable ? (
+                    <button
+                      type="button"
+                      className="nm-btn nm-btn-gold nm-btn-full"
+                      disabled={busyAction === "mine" || cfg.maintenanceMode}
+                      onClick={handleClaimMining}
+                    >
+                      {busyAction === "mine" ? "Claiming..." : `Claim +${hashesPerSession.toFixed(6)} H & +${cfg.miningNovaPerClaim ?? 1300} NXP`}
+                    </button>
+                  ) : (
+                    <button type="button" className="nm-btn nm-btn-full" disabled>
+                      Mining Active · {fmtCountdown(miningTiming.remainingMs)} Left
+                    </button>
+                  )}
+
                   <button
-                    className="nm-btn-primary"
-                    type="submit"
-                    disabled={swapBusy || !platformCfg.swapEnabled || !(parseFloat(swapInput) > 0)}
+                    type="button"
+                    className="nm-btn nm-btn-swap nm-btn-full"
+                    onClick={() => setShowSwap(true)}
                   >
-                    <Icon name="swap" size={16} />
-                    <span>{swapBusy ? "Swapping…" : platformCfg.swapEnabled ? "Confirm Swap" : "Swap Paused"}</span>
+                    <Icon name="swap" size={16} /> Swap Hashes → TON
                   </button>
-                </form>
+                </div>
 
-                <div style={{ marginTop: 20, paddingTop: 14, borderTop: "1px solid var(--border)" }}>
-                  <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>Power Tiers</div>
-                  {NOVA_POWER_TIERS.slice().reverse().map((t) => {
-                    const active = t.label === currentTier.label;
-                    return (
-                      <div key={t.label} className="nm-row" style={{ padding: "7px 0", fontSize: 13 }}>
-                        <span style={{ color: active ? "var(--accent)" : "var(--text)", fontWeight: active ? 600 : 400 }}>
-                          {t.label}{active ? " (current)" : ""}
+                <div className="nm-row" style={{ marginTop: 10, fontSize: 12 }}>
+                  <button
+                    type="button"
+                    style={{ border: "none", background: "none", color: "var(--gold)", padding: 0, fontWeight: 600 }}
+                    onClick={() => setShowStreak(true)}
+                  >
+                    🔥 Daily Check-In {streak?.canClaimToday ? "(Ready!)" : ""}
+                  </button>
+                  <span className="nm-dim">
+                    Base {fmtNum(powerInfo.basePower)} · Shop {fmtNum(powerInfo.purchasedPower)}
+                  </span>
+                </div>
+              </div>
+
+              {/* Scrolling Ticker (Real DB Data Only) */}
+              {tickerItems.length > 0 ? (
+                <div className="nm-ticker-wrap" aria-label="Top miners ticker">
+                  <div className="nm-ticker-track">
+                    {[...tickerItems, ...tickerItems].map((u, idx) => (
+                      <span key={`${u.rank}-${idx}`} className="nm-ticker-item">
+                        #{u.rank} <strong>{u.username}</strong> · {fmtNum(u.miningPower)} PWR
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="nm-card" style={{ padding: "8px 12px", textAlign: "center", fontSize: 12 }}>
+                  <span className="nm-muted">Live miner ticker will populate as verified miners climb the leaderboard.</span>
+                </div>
+              )}
+
+              {/* Live Activity Feed (Real DB Data Only) */}
+              <div className="nm-card">
+                <div className="nm-card-title">Live Activity Feed</div>
+                {activity.length === 0 ? (
+                  <div className="nm-muted" style={{ fontSize: 12.5 }}>
+                    No recent platform activity recorded yet. Start mining or complete a task to appear here!
+                  </div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {activity.slice(0, 6).map((item) => (
+                      <div key={item.id} className="nm-activity-item">
+                        <span>{describeActivity(item)}</span>
+                        <span className="nm-dim nm-mono" style={{ fontSize: 10 }}>
+                          {new Date(item.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                         </span>
-                        <span className="nm-muted nm-mono">{t.power.toLocaleString()} pwr · {t.minNova.toLocaleString()}+ NXP</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ══════════════════ TAB: SHOP ════════════════════════════════ */}
+          {tab === "shop" && (
+            <>
+              <div className="nm-card nm-card-gold" style={{ textAlign: "center" }}>
+                <div className="nm-card-title" style={{ marginBottom: 4 }}>Mining Power Upgrades</div>
+                <p className="nm-muted" style={{ fontSize: 13, margin: "0 0 12px" }}>
+                  Boost your daily hash rate permanently with verified TON upgrades. Shop power stacks on top of your base NXP tier.
+                </p>
+                <div className="nm-ton-wrap">
+                  <TonConnectButton />
+                </div>
+                {connectedAddress && (
+                  <div className="nm-mono nm-green" style={{ fontSize: 11, marginTop: 8 }}>
+                    Connected: {connectedAddress.slice(0, 8)}...{connectedAddress.slice(-6)}
+                  </div>
+                )}
+              </div>
+
+              {(shopData?.tiers ?? []).length === 0 ? (
+                <div className="nm-card" style={{ textAlign: "center" }}>
+                  <div className="nm-muted">No upgrade packs are currently available.</div>
+                </div>
+              ) : (
+                (shopData.tiers ?? []).map((tierItem) => (
+                  <div key={tierItem.id} className={`nm-shop-card ${tierItem.hot ? "hot" : ""}`}>
+                    {tierItem.hot && <span className="nm-badge">BEST VALUE</span>}
+                    <div className="nm-row" style={{ marginBottom: 8 }}>
+                      <div>
+                        <div style={{ fontFamily: "var(--font-display)", fontSize: 16, fontWeight: 800, color: "var(--text)" }}>
+                          {tierItem.label}
+                        </div>
+                        <div className="nm-mono nm-gold" style={{ fontSize: 12 }}>
+                          +{fmtNum(tierItem.novaPower)} Power & NXP
+                        </div>
+                      </div>
+                      <div style={{ textAlign: "right", paddingRight: tierItem.hot ? 0 : 0 }}>
+                        <div className="nm-mono nm-green" style={{ fontSize: 17, fontWeight: 700 }}>
+                          {tierItem.priceTon} TON
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="nm-grid-2" style={{ marginBottom: 10 }}>
+                      <div className="nm-stat-box">
+                        <div className="nm-stat-label">Est. Daily</div>
+                        <div className="nm-stat-val nm-green">+{Number(tierItem.dailyTon ?? 0).toFixed(5)} TON</div>
+                      </div>
+                      <div className="nm-stat-box">
+                        <div className="nm-stat-label">Est. 30 Days</div>
+                        <div className="nm-stat-val nm-gold">+{Number(tierItem.monthTon ?? 0).toFixed(4)} TON</div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      className={`nm-btn nm-btn-full ${tierItem.hot ? "nm-btn-gold" : "nm-btn-green"}`}
+                      disabled={busyAction === `buy:${tierItem.id}` || cfg.maintenanceMode}
+                      onClick={() => handleBuyTier(tierItem)}
+                    >
+                      <Icon name="wallet" size={15} />
+                      {busyAction === `buy:${tierItem.id}` ? "Confirm in Wallet..." : `Buy for ${tierItem.priceTon} TON`}
+                    </button>
+
+                    <details style={{ marginTop: 8 }}>
+                      <summary className="nm-dim" style={{ fontSize: 11.5, cursor: "pointer" }}>
+                        Already paid? Submit tx hash manually
+                      </summary>
+                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                        <input
+                          className="nm-input"
+                          style={{ padding: "8px 10px", fontSize: 11.5 }}
+                          placeholder="TON tx hash"
+                          value={manualTxByTier[tierItem.id] || ""}
+                          onChange={(e) =>
+                            setManualTxByTier((prev) => ({ ...prev, [tierItem.id]: e.target.value }))
+                          }
+                        />
+                        <button
+                          type="button"
+                          className="nm-btn nm-btn-sm nm-btn-outline-gold"
+                          disabled={busyAction === `manual:${tierItem.id}`}
+                          onClick={() => handleManualTxSubmit(tierItem)}
+                        >
+                          Verify
+                        </button>
+                      </div>
+                    </details>
+                  </div>
+                ))
+              )}
+            </>
+          )}
+
+          {/* ══════════════════ TAB: RANK ════════════════════════════════ */}
+          {tab === "rank" && (
+            <>
+              <div className="nm-card nm-card-gold">
+                <div className="nm-card-title" style={{ marginBottom: 4 }}>Global Mining Leaderboard</div>
+                <div className="nm-muted" style={{ fontSize: 12.5 }}>
+                  Top 50 active miners ranked by total verified mining power.
+                </div>
+              </div>
+
+              {leaderboard.length === 0 ? (
+                <div className="nm-card" style={{ textAlign: "center" }}>
+                  <div className="nm-muted">No active miners ranked yet. Start mining to take #1!</div>
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {leaderboard.map((row) => {
+                    const isMe =
+                      (user?.username && row.username === user.username) ||
+                      (user?.first_name && row.username === user.first_name);
+                    return (
+                      <div key={`${row.rank}-${row.username}`} className={`nm-list-item ${isMe ? "me" : ""}`}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                          <span
+                            className="nm-mono"
+                            style={{
+                              width: 26,
+                              textAlign: "center",
+                              fontWeight: 700,
+                              color: row.rank === 1 ? "var(--gold)" : row.rank <= 3 ? "var(--green)" : "var(--text-muted)",
+                            }}
+                          >
+                            {row.rank === 1 ? "👑" : row.rank === 2 ? "🥈" : row.rank === 3 ? "🥉" : `#${row.rank}`}
+                          </span>
+                          <Avatar name={row.username} url={row.photoUrl} />
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {row.username} {isMe ? <span className="nm-gold">(You)</span> : null}
+                            </div>
+                            <div className="nm-mono nm-dim" style={{ fontSize: 11 }}>
+                              {Number(row.dailyRate ?? 0).toFixed(5)} H/day
+                            </div>
+                          </div>
+                        </div>
+                        <div className="nm-mono nm-gold" style={{ fontSize: 13, fontWeight: 700, flexShrink: 0 }}>
+                          {fmtNum(row.miningPower)}
+                        </div>
                       </div>
                     );
                   })}
                 </div>
-              </section>
-            </div>
+              )}
+            </>
+          )}
 
-            {/* Power Upgrade Shop */}
-            <section className="nm-surface">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 14, flexWrap: "wrap" }}>
-                <div>
-                  <h2 className="nm-h2">Power Upgrades</h2>
-                  <div className="nm-muted">
-                    {tonVerifyConfigured
-                      ? "Payments are verified server-side via TON Center before crediting."
-                      : "TON receiving wallet is not configured yet. Admin configuration required before live checkout."}
+          {/* ══════════════════ TAB: TEAM ════════════════════════════════ */}
+          {tab === "team" && (
+            <>
+              <div className="nm-card nm-card-gold">
+                <div className="nm-card-title">Invite Friends & Earn</div>
+                <p className="nm-muted" style={{ fontSize: 13, margin: "0 0 10px" }}>
+                  Earn{" "}
+                  <strong className="nm-green">
+                    {Number(referrals?.referralTonBonus ?? cfg.referralTon ?? 0.005)} TON
+                  </strong>
+                  {Number(referrals?.referralNovaBonus ?? 0) > 0
+                    ? ` + ${fmtNum(referrals.referralNovaBonus)} NXP`
+                    : ""}{" "}
+                  per friend who joins with your link. Friends qualify as active after mining{" "}
+                  <strong className="nm-gold">
+                    {referrals?.activeDaysRequired ?? me?.referrals?.activeDaysRequired ?? 10} days
+                  </strong>{" "}
+                  this month.
+                </p>
+
+                <div className="nm-grid-4" style={{ marginBottom: 12 }}>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Referred</div>
+                    <div className="nm-stat-val">{referrals?.total ?? me?.referrals?.total ?? 0}</div>
                   </div>
-                </div>
-              </div>
-              <div className="nm-shop-grid">
-                {shopTiers.map((tier) => (
-                  <div key={tier.id} className="nm-surface" style={{ background: "var(--bg)", borderColor: tier.hot ? "var(--accent)" : "var(--border)" }}>
-                    <div style={{ fontSize: 12, color: tier.hot ? "var(--accent)" : "var(--muted)", marginBottom: 4 }}>
-                      {tier.hot ? "Popular · " : ""}{Number(tier.novaPower).toLocaleString()} NXP boost
-                    </div>
-                    <div className="nm-h2" style={{ marginBottom: 10 }}>{tier.label}</div>
-                    <div className="nm-mono" style={{ fontSize: 18, fontWeight: 600, marginBottom: 6 }}>{tier.priceTon} TON</div>
-                    <div className="nm-muted nm-mono" style={{ fontSize: 12, marginBottom: 14 }}>
-                      ~{Number(tier.dailyTon).toFixed(5)} TON/day
-                    </div>
-                    <button
-                      className={tier.hot ? "nm-btn-primary" : "nm-btn-secondary"}
-                      style={{ width: "100%" }}
-                      disabled={buyingTierId === tier.id}
-                      onClick={() => handleBuyTier(tier)}
-                    >
-                      {buyingTierId === tier.id ? "Opening wallet…" : tonAddress ? `Buy for ${tier.priceTon} TON` : "Connect Wallet"}
-                    </button>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Valid</div>
+                    <div className="nm-stat-val nm-green">{referrals?.qualified ?? qualifiedFriends}</div>
                   </div>
-                ))}
-              </div>
-            </section>
-          </div>
-        )}
-
-        {/* ── TAB 3: FRIENDS ───────────────────────────────────────────── */}
-        {tab === "friends" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <section className="nm-surface">
-              <h2 className="nm-h2" style={{ marginBottom: 6 }}>Invite Friends</h2>
-              <div className="nm-muted" style={{ marginBottom: 14 }}>
-                Earn +{refData.referralTonBonus} TON when a friend joins via your link. Friends qualify as active after {refData.activeDaysRequired} check-in days this month.
-              </div>
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
-                <input className="nm-input nm-mono" readOnly value={referralLink} style={{ flex: "1 1 260px" }} />
-                <button className="nm-btn-primary" onClick={copyLink}>
-                  <Icon name="copy" size={16} /> Copy Link
-                </button>
-                <a
-                  className="nm-btn-secondary"
-                  style={{ textDecoration: "none" }}
-                  href={`https://t.me/share/url?url=${encodeURIComponent(referralLink)}&text=${encodeURIComponent("Join me on NEXMINE — Mine. Earn. Grow.")}`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  <Icon name="share" size={16} /> Share
-                </a>
-              </div>
-            </section>
-
-            <section className="nm-kpi-strip">
-              <div className="nm-surface">
-                <div className="nm-muted">Total Invited</div>
-                <div className="nm-kpi-val">{refData.total}</div>
-              </div>
-              <div className="nm-surface">
-                <div className="nm-muted">Active Friends</div>
-                <div className="nm-kpi-val" style={{ color: "var(--green)" }}>{refData.qualified}</div>
-              </div>
-              <div className="nm-surface">
-                <div className="nm-muted">Withdrawal Target</div>
-                <div className="nm-kpi-val">{refData.qualified}/{refData.requiredForWithdraw}</div>
-              </div>
-            </section>
-
-            <div className="nm-grid-2">
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 8 }}>Invite Milestones</h2>
-                {REFERRAL_MILESTONES.map((m) => {
-                  const claimed = claimedMilestones.includes(m.count);
-                  const eligible = refData.qualified >= m.count && !claimed;
-                  return (
-                    <div key={m.count} className="nm-row">
-                      <div>
-                        <div style={{ fontWeight: 500 }}>{m.count} active friend{m.count > 1 ? "s" : ""}</div>
-                        <div className="nm-muted nm-mono">+{m.reward.toLocaleString()} NXP</div>
-                      </div>
-                      <button
-                        className={eligible ? "nm-btn-primary" : "nm-btn-secondary"}
-                        disabled={!eligible}
-                        onClick={() => handleClaimMilestone(m.count)}
-                      >
-                        {claimed ? "Claimed" : eligible ? "Claim" : `${refData.qualified}/${m.count}`}
-                      </button>
-                    </div>
-                  );
-                })}
-              </section>
-
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 8 }}>Your Network</h2>
-                {refData.list.length === 0 ? (
-                  <div className="nm-muted">No referrals yet. Share your link to start building your team.</div>
-                ) : (
-                  refData.list.map((r) => (
-                    <div key={r.id} className="nm-row">
-                      <div>
-                        <div style={{ fontWeight: 500 }}>{r.referred?.username || r.referred?.first_name || "Miner"}</div>
-                        <div className="nm-muted nm-mono">{r.active_days_this_month}/{refData.activeDaysRequired} active days</div>
-                      </div>
-                      <span style={{ fontSize: 12, fontWeight: 600, color: r.status === "active" ? "var(--green)" : "var(--amber)", textTransform: "capitalize" }}>
-                        {r.status}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </section>
-            </div>
-          </div>
-        )}
-
-        {/* ── TAB 4: REWARDS ───────────────────────────────────────────── */}
-        {tab === "rewards" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <section className="nm-surface">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 12 }}>
-                <h2 className="nm-h2">Daily Check-In</h2>
-                <span className="nm-muted">30-day monthly cycle</span>
-              </div>
-              <div className="nm-streak-grid">
-                {streakDays.map((d) => (
-                  <button
-                    key={d.day}
-                    type="button"
-                    className={`nm-streak-cell ${d.claimed ? "claimed" : d.isToday ? "today" : ""}`}
-                    disabled={!d.isToday || d.claimed}
-                    onClick={() => handleClaimStreak(d.day)}
-                  >
-                    <div className="nm-muted" style={{ fontSize: 11 }}>D{d.day}</div>
-                    <div className="nm-mono" style={{ fontSize: 12, fontWeight: 600, marginTop: 3, color: d.claimed ? "var(--green)" : d.ton > 0 ? "var(--accent)" : "var(--text)" }}>
-                      {d.claimed ? "Done" : d.ton > 0 ? `${d.ton}T` : d.nova >= 1000 ? `${d.nova / 1000}K` : d.nova}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            </section>
-
-            <div className="nm-grid-2">
-              <section className="nm-surface" style={{ textAlign: "center" }}>
-                <h2 className="nm-h2" style={{ marginBottom: 4 }}>Daily Dice</h2>
-                <div className="nm-muted" style={{ marginBottom: 16 }}>One roll per UTC day · 5 to 50 NXP</div>
-                <div style={{ display: "flex", justifyContent: "center", marginBottom: 16 }}>
-                  <DiceSvg value={diceState.todayValue || 6} size={72} />
-                </div>
-                <button
-                  className="nm-btn-primary"
-                  disabled={rolling || diceState.todayRolled || !platformCfg.diceEnabled}
-                  onClick={handleRollDice}
-                >
-                  {diceState.todayRolled ? `Rolled ${diceState.todayValue} (+${diceState.todayReward ?? 0} NXP)` : rolling ? "Rolling…" : !platformCfg.diceEnabled ? "Disabled" : "Roll Dice"}
-                </button>
-              </section>
-
-              <section className="nm-surface" style={{ textAlign: "center" }}>
-                <h2 className="nm-h2" style={{ marginBottom: 4 }}>Slot Spin</h2>
-                <div className="nm-muted" style={{ marginBottom: 16 }}>Match 2 for +3 NXP · Match 3 for up to +25 NXP</div>
-                <div className="nm-reels" style={{ marginBottom: 16 }}>
-                  {reels.map((sym, i) => (
-                    <div key={i} className="nm-reel">{sym}</div>
-                  ))}
-                </div>
-                <button
-                  className="nm-btn-primary"
-                  disabled={spinning || slotsRemainingSec > 0 || !platformCfg.slotsEnabled}
-                  onClick={handleSpin}
-                >
-                  {!platformCfg.slotsEnabled
-                    ? "Disabled"
-                    : slotsRemainingSec > 0
-                    ? `Cooldown ${fmtDuration(slotsRemainingSec)}`
-                    : spinning
-                    ? "Spinning…"
-                    : "Spin Reels"}
-                </button>
-              </section>
-            </div>
-
-            <div className="nm-grid-2">
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 8 }}>Tasks</h2>
-                {tasks.length === 0 ? (
-                  <div className="nm-muted">No active tasks available right now.</div>
-                ) : (
-                  tasks.map((task) => (
-                    <div key={task.id} className="nm-row">
-                      <div>
-                        <div style={{ fontWeight: 500, fontSize: 14 }}>{task.label}</div>
-                        <div className="nm-muted nm-mono">+{Number(task.reward).toLocaleString()} NXP</div>
-                      </div>
-                      <button
-                        className={task.done ? "nm-btn-secondary" : "nm-btn-primary"}
-                        disabled={task.done}
-                        onClick={() => handleClaimTask(task)}
-                      >
-                        {task.done ? "Completed" : task.action || "Claim"}
-                      </button>
-                    </div>
-                  ))
-                )}
-              </section>
-
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 8 }}>Leaderboard</h2>
-                {leaderboard.length === 0 ? (
-                  <div className="nm-muted">No active miners ranked yet.</div>
-                ) : (
-                  leaderboard.slice(0, 10).map((row) => (
-                    <div key={`${row.rank}-${row.username}`} className="nm-row">
-                      <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
-                        <span className="nm-mono nm-muted" style={{ width: 24 }}>#{row.rank}</span>
-                        <span style={{ fontWeight: 500 }}>{row.username}</span>
-                      </div>
-                      <span className="nm-mono" style={{ fontSize: 13, color: "var(--accent)" }}>
-                        {Number(row.miningPower).toLocaleString()} pwr
-                      </span>
-                    </div>
-                  ))
-                )}
-              </section>
-            </div>
-          </div>
-        )}
-
-        {/* ── TAB 5: ACCOUNT ───────────────────────────────────────────── */}
-        {tab === "account" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div className="nm-grid-2">
-              <section className="nm-surface">
-                <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 18 }}>
-                  <img
-                    src="/images/nexmine-emblem.jpg"
-                    alt="Profile"
-                    referrerPolicy="no-referrer"
-                    style={{ width: 48, height: 48, borderRadius: 12, border: "1px solid var(--border)" }}
-                  />
-                  <div>
-                    <div className="nm-h2">{user?.first_name || user?.username || "Miner"}</div>
-                    <div className="nm-muted nm-mono">
-                      ID {user?.telegram_id} · {currentTier.label}
-                    </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Pending</div>
+                    <div className="nm-stat-val nm-gold">{referrals?.pending ?? 0}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Earned</div>
+                    <div className="nm-stat-val nm-green">{Number(referrals?.totalTonEarned ?? 0).toFixed(3)}</div>
                   </div>
                 </div>
 
-                <div className="nm-row">
-                  <span className="nm-muted">TON Wallet</span>
-                  <button
-                    className="nm-btn-secondary"
-                    onClick={() => (tonAddress ? tonConnectUI.disconnect() : tonConnectUI.connectWallet().catch(() => {}))}
-                  >
-                    {tonAddress ? `${shortAddr(tonAddress)} (Disconnect)` : "Connect Wallet"}
+                <div className="nm-grid-2">
+                  <button type="button" className="nm-btn nm-btn-gold nm-btn-sm" onClick={handleShareInvite}>
+                    <Icon name="share" size={14} /> Share Link
                   </button>
-                </div>
-                <div className="nm-row">
-                  <span className="nm-muted">Telegram Broadcasts</span>
-                  <button className="nm-btn-secondary" onClick={handleToggleMute}>
-                    {user?.notifications_muted ? "Muted" : "Enabled"}
+                  <button type="button" className="nm-btn nm-btn-outline-gold nm-btn-sm" onClick={handleCopyInvite}>
+                    <Icon name="copy" size={14} /> Copy Link
                   </button>
-                </div>
-                <div className="nm-row">
-                  <span className="nm-muted">Owner Console</span>
-                  <a href="/admin" className="nm-btn-secondary" style={{ textDecoration: "none" }}>
-                    <Icon name="shield" size={15} /> Open Admin
-                  </a>
-                </div>
-              </section>
-
-              <section className="nm-surface">
-                <h2 className="nm-h2" style={{ marginBottom: 4 }}>Request Withdrawal</h2>
-                <div className="nm-muted" style={{ marginBottom: 14 }}>
-                  Minimum {platformCfg.minWithdrawTon} TON · Requires {platformCfg.withdrawRequiredRefs} active referrals ({refData.qualified} completed). Payouts are reviewed manually by an administrator.
-                </div>
-                <form onSubmit={handleWithdraw} style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <input
-                      className="nm-input nm-mono"
-                      type="number"
-                      step="any"
-                      min="0"
-                      placeholder={`Min ${platformCfg.minWithdrawTon} TON`}
-                      value={withdrawAmount}
-                      onChange={(e) => setWithdrawAmount(e.target.value)}
-                    />
-                    <button type="button" className="nm-btn-secondary" onClick={() => setWithdrawAmount(String(tonBalance))}>
-                      Max
-                    </button>
-                  </div>
-                  <input
-                    className="nm-input nm-mono"
-                    type="text"
-                    placeholder="TON address (UQ... or EQ...)"
-                    value={withdrawWallet}
-                    onChange={(e) => setWithdrawWallet(e.target.value)}
-                  />
-                  <button
-                    className="nm-btn-primary"
-                    type="submit"
-                    disabled={
-                      withdrawBusy ||
-                      !platformCfg.withdrawalsEnabled ||
-                      tonBalance < Number(platformCfg.minWithdrawTon) ||
-                      refData.qualified < Number(platformCfg.withdrawRequiredRefs)
-                    }
-                  >
-                    {withdrawBusy
-                      ? "Submitting…"
-                      : !platformCfg.withdrawalsEnabled
-                      ? "Withdrawals Paused"
-                      : tonBalance < Number(platformCfg.minWithdrawTon)
-                      ? `Need ${platformCfg.minWithdrawTon} TON`
-                      : refData.qualified < Number(platformCfg.withdrawRequiredRefs)
-                      ? `Need ${platformCfg.withdrawRequiredRefs - refData.qualified} more active friends`
-                      : "Submit Withdrawal Request"}
-                  </button>
-                </form>
-              </section>
-            </div>
-
-            <section className="nm-surface">
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 14, flexWrap: "wrap" }}>
-                <h2 className="nm-h2">History</h2>
-                <div className="nm-seg">
-                  <button className={accountSubTab === "ledger" ? "active" : ""} onClick={() => setAccountSubTab("ledger")}>Ledger</button>
-                  <button className={accountSubTab === "withdrawals" ? "active" : ""} onClick={() => setAccountSubTab("withdrawals")}>Withdrawals</button>
-                  <button className={accountSubTab === "purchases" ? "active" : ""} onClick={() => setAccountSubTab("purchases")}>Purchases</button>
                 </div>
               </div>
 
-              {accountSubTab === "ledger" && (
-                transactions.length === 0 ? (
-                  <div className="nm-muted">No ledger entries recorded yet.</div>
+              <div className="nm-card">
+                <div className="nm-card-title">Your Team ({referrals?.list?.length ?? 0})</div>
+                {!referrals || (referrals.list ?? []).length === 0 ? (
+                  <div className="nm-muted" style={{ fontSize: 13 }}>
+                    No referrals yet. Share your link to grow your team and unlock TON withdrawals ({qualifiedFriends}/{requiredRefs}).
+                  </div>
                 ) : (
-                  transactions.map((tx) => {
-                    const positive = Number(tx.amount) >= 0;
-                    return (
-                      <div className="nm-row" key={tx.id}>
-                        <div>
-                          <div style={{ fontWeight: 500, fontSize: 14 }}>{TX_LABELS[tx.tx_type] || tx.tx_type}</div>
-                          <div className="nm-muted">{tx.description || fmtDate(tx.created_at)}</div>
-                        </div>
-                        <div style={{ textAlign: "right" }}>
-                          <div className="nm-mono" style={{ fontWeight: 600, color: positive ? "var(--green)" : "var(--red)" }}>
-                            {positive ? "+" : ""}{tx.asset === "NOVA" ? Number(tx.amount).toLocaleString() : Number(tx.amount).toFixed(6)} {tx.asset === "NOVA" ? "NXP" : tx.asset}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                    {referrals.list.map((r) => {
+                      const name = r.referred?.first_name || r.referred?.username || "Miner";
+                      return (
+                        <div key={r.id} className="nm-list-item">
+                          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <Avatar name={name} url={r.referred?.photo_url} />
+                            <div>
+                              <div style={{ fontWeight: 700 }}>{name}</div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 11 }}>
+                                {r.active_days_this_month ?? 0} / {referrals.activeDaysRequired} active days
+                              </div>
+                            </div>
                           </div>
-                          <div className="nm-muted" style={{ fontSize: 11 }}>{fmtDate(tx.created_at)}</div>
+                          <span
+                            className="nm-pill"
+                            style={{
+                              borderColor: r.status === "active" ? "var(--border-green)" : "var(--border-gold)",
+                              color: r.status === "active" ? "var(--green)" : "var(--gold)",
+                            }}
+                          >
+                            {r.status}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {/* ══════════════════ TAB: TASKS (Games/Tasks/Milestones/History) */}
+          {tab === "tasks" && (
+            <>
+              <div className="nm-subtabs">
+                {[
+                  { id: "games", label: "Games" },
+                  { id: "tasks", label: "Tasks" },
+                  { id: "milestones", label: "Goals" },
+                  { id: "history", label: "History" },
+                ].map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`nm-subtab ${tasksSub === s.id ? "active" : ""}`}
+                    onClick={() => setTasksSub(s.id)}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* ── Sub-tab: Games ─────────────────────────────────────── */}
+              {tasksSub === "games" && (
+                <>
+                  {/* Fruit Slots */}
+                  <div className="nm-card nm-card-gold">
+                    <div className="nm-row">
+                      <span className="nm-card-title" style={{ margin: 0 }}>NEX Fruit Slots</span>
+                      <span className="nm-mono nm-dim" style={{ fontSize: 11 }}>
+                        {slotCooldownMs > 0 ? `Next: ${fmtCountdown(slotCooldownMs)}` : "READY"}
+                      </span>
+                    </div>
+
+                    <div className="nm-reels">
+                      {reels.map((sym, idx) => (
+                        <div key={idx} className={`nm-reel ${spinning ? "spinning" : ""}`}>
+                          <span className="nm-reel-sym">{getSlotEmoji(sym)}</span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {lastSlotWin !== null && (
+                      <div className="nm-banner" style={{ textAlign: "center", marginBottom: 10 }}>
+                        {lastSlotWin > 0 ? (
+                          <strong className="nm-green">You won +{lastSlotWin} NXP!</strong>
+                        ) : (
+                          <span className="nm-muted">No match this round.</span>
+                        )}
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="nm-btn nm-btn-gold nm-btn-full"
+                      disabled={spinning || slotCooldownMs > 0 || !cfg.slotsEnabled || cfg.maintenanceMode}
+                      onClick={handleSpinSlots}
+                    >
+                      {!cfg.slotsEnabled
+                        ? "Slots Paused"
+                        : spinning
+                        ? "Spinning..."
+                        : slotCooldownMs > 0
+                        ? `Cooldown ${fmtCountdown(slotCooldownMs)}`
+                        : "Spin Slots"}
+                    </button>
+
+                    <div className="nm-payout-grid">
+                      {Object.entries(SLOTS.SYMBOL_META).map(([k, meta]) => (
+                        <div key={k} className="nm-payout-row">
+                          <span>{meta.emoji}{meta.emoji}{meta.emoji}</span>
+                          <span className="nm-gold">+{meta.triple} NXP</span>
+                        </div>
+                      ))}
+                      <div className="nm-payout-row" style={{ gridColumn: "1 / -1" }}>
+                        <span>Any 2 Matching</span>
+                        <span className="nm-green">+{SLOTS.TWO_MATCH_REWARD} NXP</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Daily Roll Dice */}
+                  <div className="nm-card nm-card-green">
+                    <div className="nm-row">
+                      <span className="nm-card-title" style={{ margin: 0, color: "var(--green)" }}>
+                        Daily Roll Dice
+                      </span>
+                      <span className="nm-mono nm-dim" style={{ fontSize: 11 }}>
+                        {me?.dice?.todayRolled ? "CLAIMED TODAY" : "1 ROLL / DAY"}
+                      </span>
+                    </div>
+
+                    <div className="nm-dice-stage">
+                      <div className={rolling ? "nm-dice-rolling" : ""}>
+                        <DiceFace value={diceVal} size={86} />
+                      </div>
+                    </div>
+
+                    {(lastDiceWin !== null || me?.dice?.todayRolled) && (
+                      <div className="nm-banner" style={{ textAlign: "center", marginBottom: 10 }}>
+                        Today’s Roll:{" "}
+                        <strong className="nm-gold">{me?.dice?.todayValue ?? diceVal}</strong> · Reward:{" "}
+                        <strong className="nm-green">+{lastDiceWin ?? me?.dice?.todayReward ?? 0} NXP</strong>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="nm-btn nm-btn-green nm-btn-full"
+                      disabled={rolling || Boolean(me?.dice?.todayRolled) || !cfg.diceEnabled || cfg.maintenanceMode}
+                      onClick={handleRollDice}
+                    >
+                      {!cfg.diceEnabled
+                        ? "Dice Paused"
+                        : rolling
+                        ? "Rolling..."
+                        : me?.dice?.todayRolled
+                        ? "Come Back Tomorrow"
+                        : "Roll Daily Die"}
+                    </button>
+
+                    <div className="nm-payout-grid">
+                      {[1, 2, 3, 4, 5, 6].map((v) => (
+                        <div key={v} className="nm-payout-row">
+                          <span>Roll {v}</span>
+                          <span className="nm-gold">+{DICE.rewardFor(v)} NXP</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* ── Sub-tab: Tasks ─────────────────────────────────────── */}
+              {tasksSub === "tasks" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {tasks.length === 0 ? (
+                    <div className="nm-card" style={{ textAlign: "center" }}>
+                      <div className="nm-muted">No active tasks available right now.</div>
+                    </div>
+                  ) : (
+                    tasks.map((t) => (
+                      <div key={t.id} className="nm-card" style={{ padding: 12 }}>
+                        <div className="nm-row">
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: 14.5 }}>{t.label}</div>
+                            {t.description && (
+                              <div className="nm-muted" style={{ fontSize: 12 }}>{t.description}</div>
+                            )}
+                            <div className="nm-mono nm-gold" style={{ fontSize: 12, marginTop: 3 }}>
+                              +{fmtNum(t.reward)} NXP
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className={`nm-btn nm-btn-sm ${t.completed ? "" : "nm-btn-green"}`}
+                            disabled={t.completed || busyAction === `task:${t.id}`}
+                            onClick={() => handleTaskClick(t)}
+                          >
+                            {t.completed ? "Done ✓" : busyAction === `task:${t.id}` ? "..." : t.action || "Claim"}
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* ── Sub-tab: Milestones ────────────────────────────────── */}
+              {tasksSub === "milestones" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {(referrals?.milestones ?? []).map((m) => {
+                    const claimed = milestonesClaimed.includes(m.count);
+                    const validRefs = referrals?.qualified ?? qualifiedFriends;
+                    const unlocked = validRefs >= m.count;
+                    const pct = Math.min(100, (validRefs / Math.max(1, m.count)) * 100);
+                    return (
+                      <div key={m.count} className={`nm-card ${unlocked && !claimed ? "nm-card-gold" : ""}`}>
+                        <div className="nm-row" style={{ marginBottom: 6 }}>
+                          <div>
+                            <div style={{ fontFamily: "var(--font-display)", fontSize: 13 }}>
+                              {m.count} Active Friend{m.count === 1 ? "" : "s"}
+                            </div>
+                            <div className="nm-mono nm-gold" style={{ fontSize: 12 }}>
+                              Reward: +{fmtNum(m.reward)} NXP
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            className={`nm-btn nm-btn-sm ${claimed ? "" : unlocked ? "nm-btn-gold" : ""}`}
+                            disabled={claimed || !unlocked || busyAction === `ms:${m.count}`}
+                            onClick={() => handleClaimMilestone(m.count)}
+                          >
+                            {claimed ? "Claimed ✓" : unlocked ? "Claim" : <><Icon name="lock" size={12} /> {validRefs}/{m.count}</>}
+                          </button>
+                        </div>
+                        <div className="nm-progress">
+                          <div className="nm-progress-fill" style={{ width: `${pct}%` }} />
                         </div>
                       </div>
                     );
-                  })
-                )
+                  })}
+                </div>
               )}
 
-              {accountSubTab === "withdrawals" && (
-                withdrawals.length === 0 ? (
-                  <div className="nm-muted">No withdrawal requests submitted yet.</div>
-                ) : (
-                  withdrawals.map((w) => (
-                    <div className="nm-row" key={w.id}>
-                      <div>
-                        <div className="nm-mono" style={{ fontWeight: 600 }}>{Number(w.amount_ton).toFixed(4)} TON</div>
-                        <div className="nm-muted nm-mono">{shortAddr(w.wallet_address)} · {fmtDate(w.requested_at)}</div>
+              {/* ── Sub-tab: History & Account ─────────────────────────── */}
+              {tasksSub === "history" && (
+                <>
+                  <div className="nm-card">
+                    <div className="nm-row">
+                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                        <Avatar name={user?.first_name || user?.username} url={user?.photo_url} />
+                        <div>
+                          <div style={{ fontWeight: 700 }}>{user?.first_name || user?.username || "Miner"}</div>
+                          <div className="nm-mono nm-dim" style={{ fontSize: 11 }}>
+                            TG #{user?.telegram_id} · @{user?.username || "no_username"}
+                          </div>
+                        </div>
                       </div>
-                      <span style={{ fontSize: 12, fontWeight: 600, textTransform: "capitalize", color: w.status === "sent" ? "var(--green)" : w.status === "rejected" ? "var(--red)" : "var(--amber)" }}>
-                        {w.status}
-                      </span>
+                      <button
+                        type="button"
+                        className={`nm-btn nm-btn-sm ${user?.notifications_muted ? "" : "nm-btn-outline-gold"}`}
+                        onClick={handleToggleMute}
+                      >
+                        <Icon name="bell" size={13} /> {user?.notifications_muted ? "Muted" : "Alerts On"}
+                      </button>
                     </div>
-                  ))
-                )
+                  </div>
+
+                  <div className="nm-subtabs">
+                    {[
+                      { id: "ledger", label: "Ledger" },
+                      { id: "mining", label: "Mining" },
+                      { id: "withdrawals", label: "Payouts" },
+                      { id: "purchases", label: "Orders" },
+                    ].map((h) => (
+                      <button
+                        key={h.id}
+                        type="button"
+                        className={`nm-subtab ${histSub === h.id ? "active" : ""}`}
+                        onClick={() => setHistSub(h.id)}
+                      >
+                        {h.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                    {histSub === "ledger" &&
+                      (historyData.ledger.length === 0 ? (
+                        <div className="nm-card nm-muted" style={{ textAlign: "center" }}>No ledger entries yet.</div>
+                      ) : (
+                        historyData.ledger.map((l) => (
+                          <div key={l.id} className="nm-list-item">
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: 13 }}>{l.description || l.tx_type}</div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>{fmtShortDate(l.created_at)}</div>
+                            </div>
+                            <div className={`nm-mono ${Number(l.amount) >= 0 ? "nm-green" : "nm-red"}`} style={{ fontSize: 12.5, fontWeight: 700 }}>
+                              {Number(l.amount) >= 0 ? "+" : ""}
+                              {fmtNum(l.amount, l.asset === "NOVA" ? 0 : 4)} {l.asset === "NOVA" ? "NXP" : l.asset}
+                            </div>
+                          </div>
+                        ))
+                      ))}
+
+                    {histSub === "mining" &&
+                      (historyData.mining.length === 0 ? (
+                        <div className="nm-card nm-muted" style={{ textAlign: "center" }}>No mining sessions yet.</div>
+                      ) : (
+                        historyData.mining.map((s) => (
+                          <div key={s.id} className="nm-list-item">
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: 13 }}>
+                                {s.claimed_at ? "Claimed Session" : "Active Session"}
+                              </div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>{fmtShortDate(s.started_at)}</div>
+                            </div>
+                            <div className="nm-mono nm-green" style={{ fontSize: 12.5, fontWeight: 700 }}>
+                              {s.claimed_at ? `+${Number(s.hashes_earned ?? 0).toFixed(6)} H` : "Running"}
+                            </div>
+                          </div>
+                        ))
+                      ))}
+
+                    {histSub === "withdrawals" &&
+                      (historyData.withdrawals.length === 0 ? (
+                        <div className="nm-card nm-muted" style={{ textAlign: "center" }}>No withdrawal requests yet.</div>
+                      ) : (
+                        historyData.withdrawals.map((w) => (
+                          <div key={w.id} className="nm-list-item">
+                            <div>
+                              <div className="nm-mono" style={{ fontWeight: 700, fontSize: 13 }}>
+                                {Number(w.amount_ton).toFixed(4)} TON
+                              </div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>
+                                {String(w.wallet_address).slice(0, 12)}... · {fmtShortDate(w.requested_at)}
+                              </div>
+                            </div>
+                            <span className="nm-pill">{w.status}</span>
+                          </div>
+                        ))
+                      ))}
+
+                    {histSub === "purchases" &&
+                      (historyData.purchases.length === 0 ? (
+                        <div className="nm-card nm-muted" style={{ textAlign: "center" }}>No shop orders yet.</div>
+                      ) : (
+                        historyData.purchases.map((p) => (
+                          <div key={p.id} className="nm-list-item">
+                            <div>
+                              <div style={{ fontWeight: 700, fontSize: 13 }}>{p.tier_id}</div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>
+                                {p.ton_paid} TON · {fmtShortDate(p.created_at)}
+                              </div>
+                            </div>
+                            <span className="nm-pill">{p.status}</span>
+                          </div>
+                        ))
+                      ))}
+                  </div>
+                </>
               )}
+            </>
+          )}
+        </main>
 
-              {accountSubTab === "purchases" && (
-                purchases.length === 0 ? (
-                  <div className="nm-muted">No shop purchases recorded yet.</div>
-                ) : (
-                  purchases.map((p) => (
-                    <div className="nm-row" key={p.id}>
-                      <div>
-                        <div style={{ fontWeight: 500 }}>{p.tier_id} · {Number(p.ton_paid)} TON</div>
-                        <div className="nm-muted">{p.verification_note || fmtDate(p.created_at)}</div>
-                      </div>
-                      <span style={{ fontSize: 12, fontWeight: 600, textTransform: "capitalize", color: p.status === "confirmed" ? "var(--green)" : p.status === "rejected" ? "var(--red)" : "var(--amber)" }}>
-                        {p.status}
-                      </span>
-                    </div>
-                  ))
-                )
-              )}
-            </section>
-          </div>
-        )}
-      </main>
-
-      {/* Mobile Thumb-Zone Bottom Navigation */}
-      <nav className="nm-bottom-nav" aria-label="Mobile navigation">
-        {navTabs.map((n) => (
-          <button key={n.id} className={tab === n.id ? "active" : ""} onClick={() => setTab(n.id)}>
-            <Icon name={n.icon} size={20} />
-            <span>{n.label}</span>
-          </button>
-        ))}
-      </nav>
-
-      {/* Welcome Bonus Modal (user-initiated, never auto-popup) */}
-      {showGiftModal && (
-        <div className="nm-modal-backdrop" onClick={() => setShowGiftModal(false)}>
-          <div className="nm-modal" onClick={(e) => e.stopPropagation()} style={{ textAlign: "center" }}>
-            <img
-              src="/images/nexmine-emblem.jpg"
-              alt="NEXMINE Bonus"
-              referrerPolicy="no-referrer"
-              style={{ width: 64, height: 64, borderRadius: 14, marginBottom: 14, border: "1px solid var(--border)" }}
-            />
-            <h2 className="nm-h2" style={{ marginBottom: 6 }}>Welcome Bonus</h2>
-            <div className="nm-mono" style={{ fontSize: 28, fontWeight: 700, color: "var(--accent)", marginBottom: 8 }}>
-              +{platformCfg.welcomeTon} TON
-            </div>
-            <p className="nm-muted" style={{ marginBottom: 20 }}>
-              This bonus has been credited to your account ledger and is available toward your balance.
-            </p>
-            <button className="nm-btn-primary" style={{ width: "100%" }} onClick={handleClaimWelcomeGift}>
-              Got It
+        {/* ── 5-Item Bottom Nav with Elevated Center NEX Button ──────────── */}
+        <nav className="nm-nav-wrap" aria-label="Primary navigation">
+          <div className="nm-nav">
+            <button type="button" className={`nm-nav-item ${tab === "shop" ? "active" : ""}`} onClick={() => setTab("shop")}>
+              <Icon name="shop" size={19} />
+              <span>Shop</span>
+            </button>
+            <button type="button" className={`nm-nav-item ${tab === "rank" ? "active" : ""}`} onClick={() => setTab("rank")}>
+              <Icon name="rank" size={19} />
+              <span>Rank</span>
+            </button>
+            <button type="button" className={`nm-nav-center ${tab === "home" ? "active" : ""}`} onClick={() => setTab("home")}>
+              <span className="nm-nav-orb">NEX</span>
+            </button>
+            <button type="button" className={`nm-nav-item ${tab === "team" ? "active" : ""}`} onClick={() => setTab("team")}>
+              <Icon name="team" size={19} />
+              <span>Team</span>
+            </button>
+            <button type="button" className={`nm-nav-item ${tab === "tasks" ? "active" : ""}`} onClick={() => setTab("tasks")}>
+              <Icon name="tasks" size={19} />
+              <span>Tasks</span>
             </button>
           </div>
-        </div>
-      )}
+        </nav>
+
+        {/* ── Modals & Popups ────────────────────────────────────────────── */}
+        {showGift && (
+          <GiftPopup
+            welcomeTon={cfg.welcomeTon ?? 1.5}
+            onClaim={handleClaimGift}
+            onClose={() => setShowGift(false)}
+          />
+        )}
+
+        {showStreak && streak && (
+          <StreakPopup
+            streak={streak}
+            onClaim={handleClaimStreak}
+            onClose={handleCloseStreak}
+          />
+        )}
+
+        {showSwap && (
+          <SwapModal
+            hashes={user?.hashes ?? 0}
+            swapRate={swapRate}
+            enabled={cfg.swapEnabled !== false && !cfg.maintenanceMode}
+            onSwap={handleSwap}
+            onClose={() => setShowSwap(false)}
+          />
+        )}
+
+        {showWithdraw && (
+          <WithdrawModal
+            tonBalance={user?.ton_balance ?? 0}
+            minWithdrawTon={minWithdrawTon}
+            qualifiedFriends={qualifiedFriends}
+            requiredRefs={requiredRefs}
+            connectedAddress={connectedAddress}
+            enabled={cfg.withdrawalsEnabled !== false && !cfg.maintenanceMode}
+            onWithdraw={handleWithdraw}
+            onGoSwap={() => setShowSwap(true)}
+            onInvite={() => setTab("team")}
+            onClose={() => setShowWithdraw(false)}
+          />
+        )}
+      </div>
     </div>
   );
 }

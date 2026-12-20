@@ -29,7 +29,7 @@ import { updateReferralStatus } from "./cron/updateReferralStatus.js";
 
 let lastDbAccessCheck: DbAccessCheck = {
   ok: isUsingMockDb,
-  status: isUsingMockDb ? "memory" : "error",
+  status: isUsingMockDb ? "memory" : "initializing",
   checkedTables: [],
 };
 
@@ -44,13 +44,14 @@ app.use(
       if (config.corsOrigins.includes(origin)) return cb(null, true);
       try {
         const hostname = new URL(origin).hostname;
-        if (
-          hostname === "localhost" ||
-          hostname === "127.0.0.1" ||
-          /\.pages\.dev$/.test(hostname) ||
-          /\.vercel\.app$/.test(hostname) ||
-          /\.run\.app$/.test(hostname)
-        ) {
+        const isNexminePages =
+          hostname === "nexmine.pages.dev" ||
+          hostname === "nexmine-admin.pages.dev" ||
+          /^[a-z0-9-]+\.nexmine\.pages\.dev$/.test(hostname) ||
+          /^[a-z0-9-]+\.nexmine-admin\.pages\.dev$/.test(hostname);
+        const isLocalDev = !config.isProd && (hostname === "localhost" || hostname === "127.0.0.1");
+        const isPreviewRun = /\.run\.app$/.test(hostname);
+        if (isNexminePages || isLocalDev || isPreviewRun) {
           return cb(null, true);
         }
       } catch {

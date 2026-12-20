@@ -27,9 +27,9 @@ services:
       - key: PUBLIC_API_URL
         sync: false           # https://nexmine-api.onrender.com
       - key: PUBLIC_APP_URL
-        sync: false           # https://your-customer-app.pages.dev
+        sync: false           # https://nexmine.pages.dev
       - key: ADMIN_APP_URL
-        sync: false           # https://admin.nexmine.com
+        sync: false           # https://nexmine-admin.pages.dev
       - key: BOT_TOKEN
         sync: false
       - key: BOT_USERNAME
@@ -46,6 +46,8 @@ services:
         sync: false
       - key: ADMIN_JWT_SECRET
         generateValue: true
+      - key: ADMIN_BOOTSTRAP_SECRET
+        sync: false           # REQUIRED in production for one-time owner account creation
       - key: ADMIN_SECRET
         sync: false           # optional break-glass env owner secret
       - key: TON_WALLET_ADDRESS
@@ -57,4 +59,4 @@ services:
       - key: AD_POSTBACK_SECRET
         sync: false
       - key: CORS_ORIGINS
-        sync: false           # comma-separated: https://app.nexmine.com,https://admin.nexmine.com
+        sync: false           # comma-separated: https://nexmine.pages.dev,https://nexmine-admin.pages.dev

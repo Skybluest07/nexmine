@@ -7,9 +7,16 @@ import { recordActivity, recordLedger } from "../services/ledger.js";
 
 export const gamesRouter = Router();
 
+// Per-user in-process spin mutex (prevents burst double-spins on single instance while DB enforces daily limits)
+const activeSpinLocks = new Set<string>();
+
 gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
+  const userId = (req as any).auth!.sub;
+  if (activeSpinLocks.has(userId)) {
+    return res.status(429).json({ error: "Spin already in progress. Please wait." });
+  }
+  activeSpinLocks.add(userId);
   try {
-    const userId = (req as any).auth!.sub;
     const cfg = await getPlatformConfig();
 
     if (cfg.maintenance_mode) {
@@ -56,7 +63,7 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
     const now = new Date();
     const nextAvailableAt = new Date(now.getTime() + cooldownSec * 1000);
 
-    const { data: spinRow } = await supabaseAdmin
+    const { data: spinRow, error: spinErr } = await supabaseAdmin
       .from("slot_spins")
       .insert({
         user_id: userId,
@@ -66,7 +73,15 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
         next_available_at: nextAvailableAt.toISOString(),
       })
       .select("id")
-      .maybeSingle();
+      .single();
+
+    // STRICT: Never credit rewards if the spin record failed to persist
+    if (spinErr || !spinRow?.id) {
+      if (spinErr?.code === "23505") {
+        return res.status(429).json({ error: "Duplicate spin request rejected." });
+      }
+      throw spinErr ?? new Error("Failed to record slot spin");
+    }
 
     let nextNova: number | null = null;
     if (outcome.reward > 0) {
@@ -74,15 +89,8 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
         p_user_id: userId,
         p_amount: outcome.reward,
       });
-      if (rpcError) {
-        const { data: user } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
-        if (user) {
-          nextNova = Number(user.nova ?? 0) + outcome.reward;
-          await supabaseAdmin.from("users").update({ nova: nextNova }).eq("id", userId);
-        }
-      } else {
-        nextNova = Number(novaData);
-      }
+      if (rpcError) throw rpcError;
+      nextNova = Number(novaData);
 
       await recordLedger({
         userId,
@@ -91,7 +99,8 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
         balanceAfter: nextNova,
         txType: "slot_win",
         referenceType: "slot_spin",
-        referenceId: spinRow?.id,
+        referenceId: spinRow.id,
+        idempotencyKey: `slot:${spinRow.id}`,
         description: `Slot win (${outcome.reels.join(" ")})`,
       });
       await recordActivity(userId, "spin", { reward: outcome.reward });
@@ -110,6 +119,8 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
     });
   } catch (err) {
     next(err);
+  } finally {
+    activeSpinLocks.delete(userId);
   }
 });
 
@@ -138,17 +149,28 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
 
     const value = 1 + Math.floor(Math.random() * 6);
     const reward = DICE.rewardFor(value);
+    const nowIso = new Date().toISOString();
+    const utcDay = nowIso.slice(0, 10);
 
-    const { data: diceRow } = await supabaseAdmin
+    const { data: diceRow, error: diceErr } = await supabaseAdmin
       .from("dice_rolls")
       .insert({
         user_id: userId,
         value,
         reward,
-        rolled_at: new Date().toISOString(),
+        rolled_at: nowIso,
       })
       .select("id")
-      .maybeSingle();
+      .single();
+
+    // CRITICAL FIX: Abort immediately if DB insert failed (e.g., concurrent 23505 unique conflict)
+    // so a duplicate roll NEVER credits NOVA twice!
+    if (diceErr || !diceRow?.id) {
+      if (diceErr?.code === "23505") {
+        return res.status(429).json({ error: "Already rolled today" });
+      }
+      throw diceErr ?? new Error("Failed to record dice roll");
+    }
 
     let nextNova: number | null = null;
     if (reward > 0) {
@@ -156,15 +178,8 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
         p_user_id: userId,
         p_amount: reward,
       });
-      if (rpcError) {
-        const { data: user } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
-        if (user) {
-          nextNova = Number(user.nova ?? 0) + reward;
-          await supabaseAdmin.from("users").update({ nova: nextNova }).eq("id", userId);
-        }
-      } else {
-        nextNova = Number(novaData);
-      }
+      if (rpcError) throw rpcError;
+      nextNova = Number(novaData);
 
       await recordLedger({
         userId,
@@ -173,7 +188,8 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
         balanceAfter: nextNova,
         txType: "dice_roll",
         referenceType: "dice_roll",
-        referenceId: diceRow?.id,
+        referenceId: diceRow.id,
+        idempotencyKey: `dice:${userId}:${utcDay}`,
         description: `Daily dice roll (${value})`,
       });
       await recordActivity(userId, "dice", { value, reward });

@@ -8,6 +8,7 @@ export default function AuthGate({ status, onAuthenticated }) {
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
+  const [bootstrapSecret, setBootstrapSecret] = useState("");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -19,7 +20,12 @@ export default function AuthGate({ status, onAuthenticated }) {
     try {
       let res;
       if (mode === "setup") {
-        res = await adminApi.setupOwner({ email, displayName, password });
+        res = await adminApi.setupOwner({
+          email,
+          displayName,
+          password,
+          ...(bootstrapSecret.trim() ? { bootstrapSecret: bootstrapSecret.trim() } : {}),
+        });
       } else if (mode === "secret") {
         res = await adminApi.login({ secret });
       } else {
@@ -52,25 +58,45 @@ export default function AuthGate({ status, onAuthenticated }) {
         )}
 
         {!status.initialized && mode === "setup" ? (
-          <div className="adm-notice" style={{ marginBottom: 16 }}>
-            No owner account exists yet. Create the first administrator account to lock down this console.
-          </div>
+          status.bootstrapConfigured ? (
+            <div className="adm-notice" style={{ marginBottom: 16 }}>
+              No owner account exists yet. Enter the server <strong>ADMIN_BOOTSTRAP_SECRET</strong> (or <strong>ADMIN_SECRET</strong>) to create and lock the first owner account.
+            </div>
+          ) : (
+            <div className="adm-notice warn" style={{ marginBottom: 16 }}>
+              Bootstrap secret is not set on the API server. In production, owner setup is locked until <strong>ADMIN_BOOTSTRAP_SECRET</strong> (or <strong>ADMIN_SECRET</strong>) is configured on Render.
+            </div>
+          )
         ) : null}
 
         <form className="adm-form-stack" onSubmit={handleSubmit}>
           {mode === "setup" && (
-            <div className="adm-field">
-              <label className="adm-label" htmlFor="adm-name">Display name</label>
-              <input
-                id="adm-name"
-                className="adm-input"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="Platform Owner"
-                required
-                minLength={2}
-              />
-            </div>
+            <>
+              <div className="adm-field">
+                <label className="adm-label" htmlFor="adm-bootstrap">Bootstrap secret</label>
+                <input
+                  id="adm-bootstrap"
+                  type="password"
+                  className="adm-input mono"
+                  value={bootstrapSecret}
+                  onChange={(e) => setBootstrapSecret(e.target.value)}
+                  placeholder="Required when ADMIN_BOOTSTRAP_SECRET is set"
+                  required={Boolean(status.bootstrapConfigured)}
+                />
+              </div>
+              <div className="adm-field">
+                <label className="adm-label" htmlFor="adm-name">Display name</label>
+                <input
+                  id="adm-name"
+                  className="adm-input"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="Platform Owner"
+                  required
+                  minLength={2}
+                />
+              </div>
+            </>
           )}
 
           {mode !== "secret" && (

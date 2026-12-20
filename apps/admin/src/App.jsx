@@ -132,7 +132,7 @@ function OverviewView({ toast }) {
         <div className="adm-kpi">
           <div className="adm-kpi-label">NOVA Issued</div>
           <div className="adm-kpi-value">{fmtNum(kpis.totalNovaIssued)}</div>
-          <div className="adm-kpi-meta">From recent 500 ledger entries</div>
+          <div className="adm-kpi-meta">Total positive ledger credits</div>
         </div>
         <div className="adm-kpi">
           <div className="adm-kpi-label">Referrals</div>
@@ -209,7 +209,7 @@ export default function App() {
     adminApi
       .authStatus()
       .then((res) => setAuthStatus(res))
-      .catch(() => setAuthStatus({ initialized: false, envSecretConfigured: false, usingMockDb: false }));
+      .catch(() => setAuthStatus({ initialized: false, envSecretConfigured: false, bootstrapConfigured: false, usingMockDb: false }));
     return () => clearTimeout(toastTimer.current);
   }, []);
 
@@ -247,7 +247,7 @@ export default function App() {
       case "rewards": return <RewardsSection toast={toast} />;
       case "announcements": return <AnnouncementsSection toast={toast} />;
       case "admins": return <AdminsSection currentAdmin={admin} toast={toast} />;
-      case "settings": return <SettingsSection toast={toast} />;
+      case "settings": return <SettingsSection currentAdmin={admin} toast={toast} />;
       default: return <OverviewView toast={toast} />;
     }
   }
