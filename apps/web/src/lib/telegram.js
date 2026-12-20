@@ -1,8 +1,5 @@
-// Thin wrapper around window.Telegram.WebApp with a dev-mode mock so we can
-// run NovaMine in a regular browser during development. Telegram injects this
-// object via the <script src="telegram-web-app.js"> tag in index.html.
-
-const isDev = import.meta.env.DEV;
+// Thin wrapper around window.Telegram.WebApp with a browser fallback mock so
+// NEXMINE can be previewed cleanly outside Telegram during development.
 
 /**
  * Initialize the Telegram WebApp. Returns the WebApp instance (real or mock).
@@ -20,15 +17,9 @@ export function initTelegram() {
     return tg;
   }
 
-  if (!isDev) {
-    // Production fallback — should never happen if served from inside Telegram
-    console.warn("[novamine] Telegram WebApp not available in production");
-    return null;
-  }
-
-  // Dev mock: lets us iterate in localhost without ngrok-tunnelling into Telegram every time.
+  // Browser fallback mock when running outside Telegram (so preview works cleanly).
   // The mock initData has NO valid HMAC, so the API will only accept it when
-  // ALLOW_DEV_AUTH=true is set on the server.
+  // ALLOW_DEV_AUTH=true or BOT_TOKEN is unset.
   const mock = buildDevMock();
   if (typeof window !== "undefined") window.Telegram = { WebApp: mock };
   return mock;

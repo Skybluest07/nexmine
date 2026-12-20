@@ -1,7 +1,4 @@
-// Typed-ish thin client for the Render API. All economy-affecting calls
-// (mining, claiming, slots, dice, swap, withdraw) go through here
-// so the server can authoritatively validate cooldowns / balances / referrals.
-
+// NEXMINE API client. All economy mutations are validated authoritatively by the server.
 const BASE = import.meta.env.VITE_API_BASE_URL ?? "";
 
 let accessToken = null;
@@ -10,9 +7,17 @@ export function setApiToken(token) {
   accessToken = token;
 }
 
-async function request(path, { method = "GET", body, auth = true } = {}) {
+export function makeIdempotencyKey(prefix) {
+  const rand = typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}:${rand}`;
+}
+
+async function request(path, { method = "GET", body, auth = true, idempotencyKey } = {}) {
   const headers = { "Content-Type": "application/json" };
   if (auth && accessToken) headers.Authorization = `Bearer ${accessToken}`;
+  if (idempotencyKey) headers["x-idempotency-key"] = idempotencyKey;
 
   const res = await fetch(`${BASE}${path}`, {
     method,
@@ -24,11 +29,11 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
   try {
     payload = await res.json();
   } catch {
-    // not JSON
+    // non-JSON response
   }
 
   if (!res.ok) {
-    const err = new Error(payload?.error ?? `HTTP ${res.status}`);
+    const err = new Error(payload?.error ?? `Request failed (${res.status})`);
     err.status = res.status;
     err.payload = payload;
     throw err;
@@ -37,44 +42,50 @@ async function request(path, { method = "GET", body, auth = true } = {}) {
 }
 
 export const api = {
-  // Auth
   authTelegram: (initData, startParam) =>
     request("/auth/telegram", { method: "POST", body: { initData, startParam }, auth: false }),
+  claimGift: () => request("/auth/claim-gift", { method: "POST" }),
 
-  // User / state
   me: () => request("/me"),
+  transactions: () => request("/me/transactions"),
+  withdrawals: () => request("/me/withdrawals"),
+  purchases: () => request("/me/purchases"),
+  updatePreferences: (notificationsMuted) =>
+    request("/me/preferences", { method: "PATCH", body: { notificationsMuted } }),
+  getStreak: () => request("/me/streak"),
+  claimStreak: (day) => request(`/me/streak/${day}/claim`, { method: "POST" }),
+  getRewardConfig: () => request("/me/config"),
+  updateMiningPower: () => request("/me/mining-power", { method: "PATCH", body: {} }),
 
-  // Mining
   startMining: () => request("/mining/start", { method: "POST" }),
-  claimMining: () => request("/mining/claim", { method: "POST" }),
+  claimMining: () =>
+    request("/mining/claim", { method: "POST", idempotencyKey: makeIdempotencyKey("claim") }),
+  miningHistory: () => request("/mining/history"),
 
-  // Games
   spinSlots: () => request("/games/slots/spin", { method: "POST" }),
   rollDice: () => request("/games/dice/roll", { method: "POST" }),
 
-  // Swap & withdraw
-  swap: (hashes) => request("/swap", { method: "POST", body: { hashes } }),
+  swap: (hashes) =>
+    request("/swap", { method: "POST", body: { hashes }, idempotencyKey: makeIdempotencyKey("swap") }),
   requestWithdraw: (amount, walletAddress) =>
-    request("/withdraw", { method: "POST", body: { amount, walletAddress } }),
+    request("/withdraw", {
+      method: "POST",
+      body: { amount, walletAddress },
+      idempotencyKey: makeIdempotencyKey("withdraw"),
+    }),
 
-  // Shop
   listShopTiers: () => request("/shop"),
   buyShopTier: (tierId, txHash) =>
     request("/shop/buy", { method: "POST", body: { tierId, txHash } }),
 
-  // Referrals / team
   referrals: () => request("/referrals"),
-  claimGift: () => request("/auth/claim-gift", { method: "POST" }),
-  getStreak: () => request("/me/streak"),
-  claimStreak: (day) => request(`/me/streak/${day}/claim`, { method: "POST" }),
-  getRewardConfig: () => request("/me/config"),
   milestoneClaims: () => request("/referrals/milestones"),
   claimMilestone: (count) => request(`/referrals/milestones/${count}/claim`, { method: "POST" }),
 
-  // Update mining power (called automatically when NOVA changes)
-  updateMiningPower: (power) =>
-    request("/me/mining-power", { method: "PATCH", body: { mining_power: power } }),
+  tasks: () => request("/tasks"),
+  claimTask: (id) => request(`/tasks/${encodeURIComponent(id)}/claim`, { method: "POST" }),
 
-  // Leaderboard (public, no auth)
   leaderboard: () => request("/leaderboard", { auth: false }),
+  activity: () => request("/leaderboard/activity", { auth: false }),
+  adStatus: () => request("/ads/status"),
 };

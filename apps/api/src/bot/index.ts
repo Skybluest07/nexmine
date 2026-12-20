@@ -1,11 +1,169 @@
-// grammy Telegram bot. In production we mount the webhook on the same Express
-// app so Render's single web service handles both the HTTP API and the bot.
-// In development (NODE_ENV !== "production") we long-poll instead so no public
-// URL is needed.
+// NEXMINE Grammy Telegram bot (@GetNexMineBot).
+// Production: webhook mounted on Express (/telegram/webhook).
+// Development: long polling when BOT_TOKEN is set.
 import { Bot, webhookCallback } from "grammy";
 import type { Express } from "express";
 import { config } from "../config.js";
 import { supabaseAdmin } from "../lib/supabase.js";
+import { getPlatformConfig } from "../services/configService.js";
+import { recordLedger } from "../services/ledger.js";
+
+let botInstance: Bot | null = null;
+
+export function getBot(): Bot | null {
+  return botInstance;
+}
+
+function getMiniAppUrl(botUsername: string, startParam?: string | null) {
+  if (botUsername) {
+    return `https://t.me/${botUsername}/app${startParam ? `?startapp=${encodeURIComponent(startParam)}` : ""}`;
+  }
+  return config.publicAppUrl.replace(/\/$/, "");
+}
+
+async function ensureTelegramUserRegistered(from: any, startParam: string | null) {
+  if (!from?.id) return;
+  try {
+    const { data: existing } = await supabaseAdmin
+      .from("users")
+      .select("id")
+      .eq("telegram_id", from.id)
+      .maybeSingle();
+
+    if (existing) {
+      await supabaseAdmin
+        .from("users")
+        .update({
+          username: from.username ?? null,
+          first_name: from.first_name ?? null,
+          last_name: from.last_name ?? null,
+          last_seen_at: new Date().toISOString(),
+        })
+        .eq("id", existing.id);
+      return;
+    }
+
+    const cfg = await getPlatformConfig();
+    const welcomeTon = Number(cfg.welcome_ton ?? 1.5);
+    const referralTon = Number(cfg.referral_ton ?? 0.005);
+
+    let referrerId: string | null = null;
+    const match = startParam ? /^ref_(\d{1,15})$/.exec(startParam) : null;
+    const refTgId = match ? Number(match[1]) : null;
+    if (refTgId && refTgId !== from.id) {
+      const { data: refUser } = await supabaseAdmin
+        .from("users")
+        .select("id")
+        .eq("telegram_id", refTgId)
+        .maybeSingle();
+      referrerId = refUser?.id ?? null;
+    }
+
+    const { data: inserted } = await supabaseAdmin
+      .from("users")
+      .insert({
+        telegram_id: from.id,
+        username: from.username ?? null,
+        first_name: from.first_name ?? null,
+        last_name: from.last_name ?? null,
+        language_code: from.language_code ?? null,
+        is_premium: !!from.is_premium,
+        referrer_id: referrerId,
+        ton_balance: welcomeTon,
+        gift_claimed: false,
+        status: "active",
+      })
+      .select("id")
+      .maybeSingle();
+
+    if (inserted?.id) {
+      await recordLedger({
+        userId: inserted.id,
+        asset: "TON",
+        amount: welcomeTon,
+        balanceAfter: welcomeTon,
+        txType: "welcome_bonus",
+        description: "Welcome bonus on Telegram bot signup",
+        idempotencyKey: `welcome:${inserted.id}`,
+      });
+
+      if (referrerId) {
+        await supabaseAdmin
+          .from("referrals")
+          .insert({ referrer_id: referrerId, referred_id: inserted.id, status: "pending", ton_earned: referralTon });
+        const { data: ref } = await supabaseAdmin
+          .from("users")
+          .select("ton_balance")
+          .eq("id", referrerId)
+          .maybeSingle();
+        if (ref) {
+          const nextTon = +(Number(ref.ton_balance ?? 0) + referralTon).toFixed(9);
+          await supabaseAdmin.from("users").update({ ton_balance: nextTon }).eq("id", referrerId);
+          await recordLedger({
+            userId: referrerId,
+            asset: "TON",
+            amount: referralTon,
+            balanceAfter: nextTon,
+            txType: "referral_bonus",
+            referenceType: "user",
+            referenceId: inserted.id,
+            description: "Referral signup bonus",
+            idempotencyKey: `ref_signup:${referrerId}:${inserted.id}`,
+          });
+        }
+      }
+    }
+  } catch (err: any) {
+    console.error("[bot] user init error:", err?.message ?? err);
+  }
+}
+
+async function sendWelcome(ctx: any, startParam: string | null) {
+  const cfg = await getPlatformConfig();
+  const brand = String(cfg.platform_name ?? "NEXMINE");
+  const tagline = String(cfg.tagline ?? "Mine. Earn. Grow.");
+  const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
+  const miniAppUrl = getMiniAppUrl(botUsername, startParam);
+  const webAppDirectUrl = config.publicAppUrl.replace(/\/$/, "");
+  const isHttps = /^https:\/\//i.test(webAppDirectUrl);
+
+  await ensureTelegramUserRegistered(ctx.from, startParam);
+
+  const caption = [
+    `*${brand}* — ${tagline}`,
+    "",
+    "Start a daily mining session, invite friends, collect streak rewards, and manage your TON withdrawals inside the Mini App.",
+    startParam ? `\nReferral linked: \`${startParam}\`` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        isHttps
+          ? { text: `Open ${brand}`, web_app: { url: webAppDirectUrl + (startParam ? `?startapp=${encodeURIComponent(startParam)}` : "") } }
+          : { text: `Open ${brand}`, url: miniAppUrl },
+      ],
+      [{ text: "Get Invite Link", callback_data: "nexmine_invite" }],
+    ],
+  };
+
+  if (config.bot.welcomeImageUrl && /^https:\/\//i.test(config.bot.welcomeImageUrl)) {
+    try {
+      await ctx.replyWithPhoto(config.bot.welcomeImageUrl, {
+        caption,
+        parse_mode: "Markdown",
+        reply_markup: replyMarkup,
+      });
+      return;
+    } catch {
+      // Fallback to text if photo URL fails
+    }
+  }
+
+  await ctx.reply(caption, { parse_mode: "Markdown", reply_markup: replyMarkup });
+}
 
 export async function startBot(app: Express) {
   if (!config.bot.token) {
@@ -14,72 +172,80 @@ export async function startBot(app: Express) {
   }
 
   const bot = new Bot(config.bot.token);
+  botInstance = bot;
 
-  // ── Commands ──
+  bot.catch((err) => {
+    console.error("[bot] handler error:", err.message);
+  });
+
   bot.command("start", async (ctx) => {
-    // Telegram passes referral code as the first argument: /start <code>
     const startParam = ctx.match?.toString().trim() || null;
-    const miniAppUrl = config.bot.publicUrl.replace(/\/$/, ""); // we'll point this at the Vercel URL via env
+    await sendWelcome(ctx, startParam);
+  });
 
-    await ctx.reply(
-      [
-        "⛏️ *Welcome to NovaMine* — mine NOVA, earn TON.",
-        "",
-        startParam ? `Referral: \`${startParam}\`` : "",
-        "Tap below to launch the app.",
-      ]
-        .filter(Boolean)
-        .join("\n"),
-      {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: "🚀 Open NovaMine",
-                // For Mini Apps, this should be the Vercel URL set in BotFather.
-                // Linking to t.me/<bot>/<app> is also fine.
-                url: config.bot.username
-                  ? `https://t.me/${config.bot.username}/app${startParam ? `?startapp=${startParam}` : ""}`
-                  : miniAppUrl,
-              },
-            ],
-          ],
-        },
-      }
-    );
+  bot.command("restart", async (ctx) => {
+    await sendWelcome(ctx, null);
   });
 
   bot.command("help", (ctx) =>
     ctx.reply(
-      "Commands:\n/start — open the Mini App\n/invite — get your referral link\n/balance — view your NOVA & TON"
+      "NEXMINE Commands\n\n/start — Launch the Mini App\n/restart — Refresh your welcome menu\n/invite — Get your referral link\n/balance — View your current balance"
     )
   );
 
   bot.command("invite", async (ctx) => {
     const userId = ctx.from?.id;
-    if (!userId || !config.bot.username) return ctx.reply("Bot not configured yet.");
-    const link = `https://t.me/${config.bot.username}/app?startapp=ref_${userId}`;
+    const cfg = await getPlatformConfig();
+    const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
+    if (!userId) return;
+    const link = `https://t.me/${botUsername}/app?startapp=ref_${userId}`;
+    await ctx.reply(`Your NEXMINE referral link:\n\n${link}\n\nShare it with friends to grow your mining network.`);
+  });
+
+  bot.command("balance", async (ctx) => {
+    const tgId = ctx.from?.id;
+    if (!tgId) return;
+    const { data: user } = await supabaseAdmin
+      .from("users")
+      .select("nova, hashes, ton_balance, mining_power")
+      .eq("telegram_id", tgId)
+      .maybeSingle();
+    if (!user) {
+      return ctx.reply("Account not found yet. Tap /start to initialize your NEXMINE account.");
+    }
     await ctx.reply(
-      `🔗 Your referral link:\n\n${link}\n\nEarn 3,000 NOVA + 15% commission per active friend.`
+      [
+        "Your NEXMINE Balance",
+        `NXP Points: ${Number(user.nova ?? 0).toLocaleString()}`,
+        `Mined Hashes: ${Number(user.hashes ?? 0).toFixed(8)}`,
+        `TON Balance: ${Number(user.ton_balance ?? 0).toFixed(5)} TON`,
+        `Mining Power: ${Number(user.mining_power ?? 1000).toLocaleString()}`,
+      ].join("\n")
     );
   });
 
-  // Catch-all for plain messages
-  bot.on("message", async (ctx) => {
-    await ctx.reply("Tap /start to open NovaMine.");
+  bot.callbackQuery("nexmine_invite", async (ctx) => {
+    const userId = ctx.from?.id;
+    const cfg = await getPlatformConfig();
+    const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
+    await ctx.answerCallbackQuery();
+    if (userId) {
+      await ctx.reply(`Your referral link:\nhttps://t.me/${botUsername}/app?startapp=ref_${userId}`);
+    }
   });
 
-  // ── Notification Schedulers ─────────────────────────────────────────────────
+  bot.on("message", async (ctx) => {
+    await ctx.reply("Tap /start to open NEXMINE.");
+  });
 
-  // Runs every 5 minutes — checks for unclaimed mining sessions > 8 hours old
-  // and users who haven't logged in for > 24 hours
   async function runNotifications() {
-    if (!config.isProd) return; // only in production
+    if (!config.isProd) return;
     try {
       const now = new Date();
+      const cfg = await getPlatformConfig();
+      const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
+      const openUrl = getMiniAppUrl(botUsername);
 
-      // ── 1. Unclaimed mining reminder (session > 8 hours old) ──
       const eightHoursAgo = new Date(now.getTime() - 8 * 60 * 60 * 1000).toISOString();
       const { data: miningSessions } = await supabaseAdmin
         .from("mining_sessions")
@@ -87,106 +253,39 @@ export async function startBot(app: Express) {
         .lt("claim_ready_at", eightHoursAgo)
         .is("claimed_at", null);
 
-      for (const session of (miningSessions ?? [])) {
+      for (const session of miningSessions ?? []) {
         const u = (session as any).users;
         if (!u?.telegram_id) continue;
-
-        // Don't spam — only notify once per 8 hours per user
         const lastNotified = u.notified_mining_at ? new Date(u.notified_mining_at) : null;
         if (lastNotified && now.getTime() - lastNotified.getTime() < 8 * 60 * 60 * 1000) continue;
 
         try {
           await bot.api.sendMessage(
             u.telegram_id,
-            `⛏️ *Hey ${u.first_name ?? "Miner"}!*
-
-Your NOVA mining session is ready to collect! Don't let it sit — tap below to claim your rewards now.`,
-            {
-              parse_mode: "Markdown",
-              reply_markup: {
-                inline_keyboard: [[{
-                  text: "⚡ Claim NOVA Now",
-                  url: config.bot.username
-                    ? `https://t.me/${config.bot.username}/app`
-                    : config.bot.publicUrl,
-                }]],
-              },
-            }
+            `Your NEXMINE session is ready to claim, ${u.first_name ?? "Miner"}. Open the app to collect your rewards.`,
+            { reply_markup: { inline_keyboard: [[{ text: "Open NEXMINE", url: openUrl }]] } }
           );
-          // Update notified_mining_at
-          await supabaseAdmin
-            .from("users")
-            .update({ notified_mining_at: now.toISOString() })
-            .eq("id", session.user_id);
-        } catch (_) { /* user may have blocked the bot */ }
-      }
-
-      // ── 2. Inactivity reminder (no login for > 24 hours) ──
-      const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
-      const { data: inactiveUsers } = await supabaseAdmin
-        .from("users")
-        .select("id, telegram_id, first_name, last_seen_at, notified_inactive_at")
-        .lt("last_seen_at", oneDayAgo)
-        .not("telegram_id", "is", null);
-
-      for (const u of (inactiveUsers ?? [])) {
-        if (!u.telegram_id) continue;
-
-        // Don't re-notify within 24 hours of last inactive notification
-        const lastNotified = u.notified_inactive_at ? new Date(u.notified_inactive_at) : null;
-        if (lastNotified && now.getTime() - lastNotified.getTime() < 24 * 60 * 60 * 1000) continue;
-
-        try {
-          await bot.api.sendMessage(
-            u.telegram_id,
-            `🌟 *Miss you, ${u.first_name ?? "Miner"}!*
-
-You haven't logged into NovaMine today. Your mining is waiting and daily rewards are ready to claim!
-
-Tap below to get back on track.`,
-            {
-              parse_mode: "Markdown",
-              reply_markup: {
-                inline_keyboard: [[{
-                  text: "🚀 Open NovaMine",
-                  url: config.bot.username
-                    ? `https://t.me/${config.bot.username}/app`
-                    : config.bot.publicUrl,
-                }]],
-              },
-            }
-          );
-          await supabaseAdmin
-            .from("users")
-            .update({ notified_inactive_at: now.toISOString() })
-            .eq("id", u.id);
-        } catch (_) { /* user may have blocked the bot */ }
+          await supabaseAdmin.from("users").update({ notified_mining_at: now.toISOString() }).eq("id", session.user_id);
+        } catch (err: any) {
+          if (err?.error_code === 403) {
+            await supabaseAdmin.from("users").update({ bot_blocked: true }).eq("id", session.user_id);
+          }
+        }
       }
     } catch (err) {
-      console.error("[bot] notification scheduler error:", err);
+      console.error("[bot] notification error:", err);
     }
   }
 
-  // Run every 5 minutes (UptimeRobot keeps the server alive)
-  setInterval(runNotifications, 5 * 60 * 1000);
-  // Also run once on startup after a short delay
-  setTimeout(runNotifications, 30 * 1000);
+  const notifTimer = setInterval(runNotifications, 5 * 60 * 1000);
+  if (typeof notifTimer.unref === "function") notifTimer.unref();
 
-  // ── Bootstrap webhook (prod) or long-poll (dev) ──
   if (config.isProd && config.bot.publicUrl) {
     const path = "/telegram/webhook";
-
-    // Telegram only allows A-Za-z0-9_- in the secret token (1–256 chars).
-    // Strip any disallowed characters so a mis-configured env var doesn't crash the bot.
     const rawSecret = config.bot.webhookSecret || "";
     const webhookSecret = rawSecret.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 256) || undefined;
 
-    app.use(
-      path,
-      webhookCallback(bot, "express", {
-        secretToken: webhookSecret,
-      })
-    );
+    app.use(path, webhookCallback(bot, "express", { secretToken: webhookSecret }));
 
     const webhookUrl = `${config.bot.publicUrl.replace(/\/$/, "")}${path}`;
     try {
@@ -199,9 +298,63 @@ Tap below to get back on track.`,
       console.error("[bot] failed to set webhook:", err);
     }
   } else {
-    // Long polling for local dev
     bot.start({
       onStart: (info) => console.log(`[bot] long-polling as @${info.username}`),
     });
   }
+}
+
+export async function broadcastTelegramMessage(params: {
+  announcementId: string;
+  title: string;
+  body: string;
+  users: Array<{ id: string; telegram_id: number; bot_blocked?: boolean }>;
+}) {
+  let sentCount = 0;
+  let failedCount = 0;
+  let blockedCount = 0;
+
+  if (!botInstance) {
+    return { sentCount: 0, failedCount: 0, blockedCount: 0, botActive: false };
+  }
+
+  const text = `${params.title}\n\n${params.body}`;
+  for (const u of params.users) {
+    if (!u.telegram_id) continue;
+    if (u.bot_blocked) {
+      blockedCount++;
+      await supabaseAdmin.from("announcement_deliveries").insert({
+        announcement_id: params.announcementId,
+        user_id: u.id,
+        status: "blocked",
+        error_message: "User previously blocked bot",
+      });
+      continue;
+    }
+    try {
+      await botInstance.api.sendMessage(u.telegram_id, text);
+      sentCount++;
+      await supabaseAdmin.from("announcement_deliveries").insert({
+        announcement_id: params.announcementId,
+        user_id: u.id,
+        status: "sent",
+      });
+    } catch (err: any) {
+      const blocked = err?.error_code === 403;
+      if (blocked) {
+        blockedCount++;
+        await supabaseAdmin.from("users").update({ bot_blocked: true }).eq("id", u.id);
+      } else {
+        failedCount++;
+      }
+      await supabaseAdmin.from("announcement_deliveries").insert({
+        announcement_id: params.announcementId,
+        user_id: u.id,
+        status: blocked ? "blocked" : "failed",
+        error_message: String(err?.message ?? "Delivery failed").slice(0, 200),
+      });
+    }
+  }
+
+  return { sentCount, failedCount, blockedCount, botActive: true };
 }

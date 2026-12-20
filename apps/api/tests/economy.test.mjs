@@ -1,0 +1,369 @@
+import { describe, it, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = 3098;
+const BASE = `http://127.0.0.1:${PORT}`;
+
+let serverProc;
+
+function makeDevInitData({ id, username, first_name = "Test", last_name = "Miner" }) {
+  const params = new URLSearchParams({
+    user: JSON.stringify({ id, username, first_name, last_name, language_code: "en", is_premium: false }),
+    auth_date: String(Math.floor(Date.now() / 1000)),
+    query_id: "TEST_QUERY",
+    hash: "DEV_NO_HMAC",
+  });
+  return params.toString();
+}
+
+async function req(urlPath, { method = "GET", token, body, headers = {} } = {}) {
+  const finalHeaders = { "Content-Type": "application/json", ...headers };
+  if (token) finalHeaders.Authorization = `Bearer ${token}`;
+  const res = await fetch(`${BASE}${urlPath}`, {
+    method,
+    headers: finalHeaders,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const json = await res.json().catch(() => ({}));
+  return { status: res.status, headers: res.headers, body: json };
+}
+
+async function waitForHealth(timeoutMs = 10000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${BASE}/health`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error("API server did not become healthy in time");
+}
+
+describe("NEXMINE API & Owner Console integration tests", () => {
+  let referrerToken;
+  let referrerId;
+  let userToken;
+  let userId;
+  let adminToken;
+  let withdrawalId;
+
+  before(async () => {
+    const entry = path.resolve(__dirname, "../dist/index.js");
+    serverProc = spawn(process.execPath, [entry], {
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        NODE_ENV: "test",
+        ALLOW_DEV_AUTH: "true",
+        SUPABASE_URL: "",
+        SUPABASE_SERVICE_ROLE_KEY: "",
+        BOT_TOKEN: "",
+        TON_WALLET_ADDRESS: "",
+        ADMIN_SECRET: "",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await waitForHealth();
+  });
+
+  after(() => {
+    if (serverProc && !serverProc.killed) serverProc.kill("SIGTERM");
+  });
+
+  it("health, shop catalog, leaderboard, and activity endpoints respond cleanly", async () => {
+    const health = await req("/health");
+    assert.equal(health.status, 200);
+    assert.equal(health.body.ok, true);
+
+    const shop = await req("/shop");
+    assert.equal(shop.status, 200);
+    assert.ok(Array.isArray(shop.body.tiers) && shop.body.tiers.length > 0);
+    assert.equal(shop.body.tonVerificationConfigured, false);
+
+    const lb = await req("/leaderboard");
+    assert.equal(lb.status, 200);
+    assert.ok(Array.isArray(lb.body.top));
+
+    const act = await req("/leaderboard/activity");
+    assert.equal(act.status, 200);
+    assert.ok(Array.isArray(act.body.items));
+  });
+
+  it("registers users with welcome bonus and referral bonus in immutable ledger", async () => {
+    const refAuth = await req("/auth/telegram", {
+      method: "POST",
+      body: { initData: makeDevInitData({ id: 9001001, username: "alice_ref" }) },
+    });
+    assert.equal(refAuth.status, 200);
+    assert.equal(refAuth.body.isNewUser, true);
+    referrerToken = refAuth.body.accessToken;
+    referrerId = refAuth.body.user.id;
+
+    const bobAuth = await req("/auth/telegram", {
+      method: "POST",
+      body: {
+        initData: makeDevInitData({ id: 9001002, username: "bob_miner" }),
+        startParam: "ref_9001001",
+      },
+    });
+    assert.equal(bobAuth.status, 200);
+    assert.equal(bobAuth.body.isNewUser, true);
+    userToken = bobAuth.body.accessToken;
+    userId = bobAuth.body.user.id;
+
+    const txRes = await req("/me/transactions", { token: referrerToken });
+    assert.equal(txRes.status, 200);
+    const types = txRes.body.transactions.map((t) => t.tx_type);
+    assert.ok(types.includes("welcome_bonus"));
+    assert.ok(types.includes("referral_bonus"));
+  });
+
+  it("enforces mining session lifecycle: start, duplicate 409, premature claim 425", async () => {
+    const start1 = await req("/mining/start", { method: "POST", token: userToken });
+    assert.equal(start1.status, 200);
+    assert.ok(start1.body.sessionId);
+
+    const start2 = await req("/mining/start", { method: "POST", token: userToken });
+    assert.equal(start2.status, 409);
+
+    const earlyClaim = await req("/mining/claim", { method: "POST", token: userToken });
+    assert.equal(earlyClaim.status, 425);
+  });
+
+  it("enforces task duplicate guard, streak day check, and daily dice limit", async () => {
+    const tasksList = await req("/tasks", { token: userToken });
+    assert.equal(tasksList.status, 200);
+    assert.ok(tasksList.body.tasks.length > 0);
+    const firstTaskId = tasksList.body.tasks[0].id;
+
+    const claim1 = await req(`/tasks/${firstTaskId}/claim`, { method: "POST", token: userToken });
+    assert.equal(claim1.status, 200);
+    const claim2 = await req(`/tasks/${firstTaskId}/claim`, { method: "POST", token: userToken });
+    assert.equal(claim2.status, 409);
+
+    const wrongDay = new Date().getUTCDate() === 1 ? 2 : 1;
+    const streakBad = await req(`/me/streak/${wrongDay}/claim`, { method: "POST", token: userToken });
+    assert.equal(streakBad.status, 400);
+
+    const today = new Date().getUTCDate();
+    const streakOk = await req(`/me/streak/${today}/claim`, { method: "POST", token: userToken });
+    assert.equal(streakOk.status, 200);
+    const streakDup = await req(`/me/streak/${today}/claim`, { method: "POST", token: userToken });
+    assert.equal(streakDup.status, 409);
+
+    const dice1 = await req("/games/dice/roll", { method: "POST", token: userToken });
+    assert.equal(dice1.status, 200);
+    const dice2 = await req("/games/dice/roll", { method: "POST", token: userToken });
+    assert.equal(dice2.status, 429);
+  });
+
+  it("does not auto-credit unverified shop purchases and rejects duplicate txHash replay", async () => {
+    const shop = await req("/shop");
+    const tierId = shop.body.tiers[0].id;
+    const txHash = "0xtest_unverified_tx_hash_1234567890abcdef";
+
+    const buy1 = await req("/shop/buy", {
+      method: "POST",
+      token: userToken,
+      body: { tierId, txHash },
+    });
+    assert.equal(buy1.status, 200);
+    assert.equal(buy1.body.status, "pending");
+    assert.equal(buy1.body.verificationStatus, "unconfigured");
+
+    const buyDup = await req("/shop/buy", {
+      method: "POST",
+      token: userToken,
+      body: { tierId, txHash },
+    });
+    assert.equal(buyDup.status, 409);
+  });
+
+  it("validates swap insufficient funds and withdrawal rules", async () => {
+    const badSwap = await req("/swap", {
+      method: "POST",
+      token: userToken,
+      body: { hashes: 999999 },
+    });
+    assert.equal(badSwap.status, 400);
+
+    const badAddr = await req("/withdraw", {
+      method: "POST",
+      token: userToken,
+      body: { amount: 2.0, walletAddress: "not-a-ton-wallet" },
+    });
+    assert.equal(badAddr.status, 400);
+
+    const tooLow = await req("/withdraw", {
+      method: "POST",
+      token: userToken,
+      body: { amount: 0.5, walletAddress: "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ" },
+    });
+    assert.equal(tooLow.status, 400);
+
+    const noRefs = await req("/withdraw", {
+      method: "POST",
+      token: userToken,
+      body: { amount: 2.0, walletAddress: "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ" },
+    });
+    assert.equal(noRefs.status, 403);
+  });
+
+  it("secures owner admin console: first-run setup, blocks re-init, rejects user JWT, runs audited adjustments", async () => {
+    const statusBefore = await req("/api/admin/auth/status");
+    assert.equal(statusBefore.status, 200);
+    assert.equal(statusBefore.body.initialized, false);
+
+    // User JWT must NEVER access admin endpoints
+    const userOnAdmin = await req("/api/admin/overview", { token: userToken });
+    assert.equal(userOnAdmin.status, 401);
+
+    // First-run owner setup
+    const setup = await req("/api/admin/auth/setup", {
+      method: "POST",
+      body: { email: "owner@nexmine.test", displayName: "NEXMINE Owner", password: "StrongPassword!1" },
+    });
+    assert.equal(setup.status, 201);
+    adminToken = setup.body.token;
+    assert.ok(adminToken);
+
+    // Second setup attempt must be locked out
+    const setupAgain = await req("/api/admin/auth/setup", {
+      method: "POST",
+      body: { email: "attacker@nexmine.test", displayName: "Attacker", password: "StrongPassword!2" },
+    });
+    assert.equal(setupAgain.status, 409);
+
+    // Wrong password rejected
+    const badLogin = await req("/api/admin/auth/login", {
+      method: "POST",
+      body: { email: "owner@nexmine.test", password: "WrongPassword" },
+    });
+    assert.equal(badLogin.status, 401);
+
+    // Valid login succeeds
+    const goodLogin = await req("/api/admin/auth/login", {
+      method: "POST",
+      body: { email: "owner@nexmine.test", password: "StrongPassword!1" },
+    });
+    assert.equal(goodLogin.status, 200);
+    assert.ok(goodLogin.body.token);
+
+    // Overview returns real counts
+    const ov = await req("/api/admin/overview", { token: adminToken });
+    assert.equal(ov.status, 200);
+    assert.equal(ov.body.kpis.totalUsers, 2);
+
+    // Audited balance adjustment: grant HASHES and TON to bob_miner
+    const adjH = await req(`/api/admin/users/${userId}/adjust-balance`, {
+      method: "POST",
+      token: adminToken,
+      body: { asset: "HASHES", amount: 50, reason: "Integration test hash credit" },
+    });
+    assert.equal(adjH.status, 200);
+
+    const adjT = await req(`/api/admin/users/${userId}/adjust-balance`, {
+      method: "POST",
+      token: adminToken,
+      body: { asset: "TON", amount: 5, reason: "Integration test TON credit" },
+    });
+    assert.equal(adjT.status, 200);
+
+    // Swap now succeeds atomically + idempotency replay returns identical response without double debit
+    const idemKey = "test-swap-idem-key-0001";
+    const swap1 = await req("/swap", {
+      method: "POST",
+      token: userToken,
+      headers: { "x-idempotency-key": idemKey },
+      body: { hashes: 11.5054 },
+    });
+    assert.equal(swap1.status, 200);
+    const swapReplay = await req("/swap", {
+      method: "POST",
+      token: userToken,
+      headers: { "x-idempotency-key": idemKey },
+      body: { hashes: 11.5054 },
+    });
+    assert.equal(swapReplay.status, 200);
+    assert.equal(swapReplay.body.tonBalance, swap1.body.tonBalance);
+
+    // Update live settings: lower withdraw_required_refs to 0 so we can test withdrawal + refund cycle
+    const patchCfg = await req("/api/admin/settings", {
+      method: "PATCH",
+      token: adminToken,
+      body: { settings: { withdraw_required_refs: 0, swap_hash_to_ton_rate: 12.5 } },
+    });
+    assert.equal(patchCfg.status, 200);
+
+    const meRes = await req("/me", { token: userToken });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.body.config.swapHashToTonRate, 12.5);
+
+    // Submit withdrawal and reject it via admin to confirm atomic TON refund + ledger entry
+    const wReq = await req("/withdraw", {
+      method: "POST",
+      token: userToken,
+      body: { amount: 2.0, walletAddress: "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ" },
+    });
+    assert.equal(wReq.status, 200);
+    withdrawalId = wReq.body.withdrawalId;
+    const afterDebitTon = wReq.body.newTonBalance;
+
+    const wReject = await req(`/api/admin/withdrawals/${withdrawalId}`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { action: "reject", notes: "Test rejection refund" },
+    });
+    assert.equal(wReject.status, 200);
+
+    const afterRefundMe = await req("/me", { token: userToken });
+    assert.equal(afterRefundMe.status, 200);
+    assert.ok(Math.abs(Number(afterRefundMe.body.user.ton_balance) - (afterDebitTon + 2.0)) < 1e-6);
+
+    // Suspending a user immediately blocks further authenticated API access
+    const susp = await req(`/api/admin/users/${referrerId}/status`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { status: "suspended", reason: "Abuse check" },
+    });
+    assert.equal(susp.status, 200);
+    const blockedMe = await req("/me", { token: referrerToken });
+    assert.equal(blockedMe.status, 403);
+
+    // Audit log captured privileged actions
+    const logs = await req("/api/admin/audit-logs", { token: adminToken });
+    assert.equal(logs.status, 200);
+    const actions = logs.body.logs.map((l) => l.action);
+    assert.ok(actions.includes("owner_setup_completed"));
+    assert.ok(actions.includes("balance_adjusted"));
+    assert.ok(actions.includes("withdrawal_reject"));
+    assert.ok(actions.includes("user_status_suspended"));
+  });
+
+  it("publishes in-app announcements cleanly when bot is unconfigured", async () => {
+    const ann = await req("/api/admin/announcements", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        title: "Welcome to NEXMINE",
+        body: "Live announcement test message.",
+        audience: "all",
+        channel: "both",
+        pinned: true,
+        sendNow: true,
+      },
+    });
+    assert.equal(ann.status, 200);
+    assert.equal(ann.body.delivery.sentCount, 0);
+
+    const meRes = await req("/me", { token: userToken });
+    assert.ok(meRes.body.announcements.some((a) => a.title === "Welcome to NEXMINE"));
+  });
+});

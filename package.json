@@ -1,19 +1,25 @@
 {
-  "name": "novamine-app",
-  "version": "0.1.0",
+  "name": "nexmine-platform",
+  "version": "1.0.0",
   "private": true,
-  "description": "NovaMine — Telegram Mini App for mining NOVA and earning TON",
+  "description": "NEXMINE — Mine. Earn. Grow. Telegram mining platform, customer Mini App, and owner admin console",
   "workspaces": [
     "apps/*",
     "packages/*"
   ],
   "scripts": {
+    "dev": "npm run build:web && npm run build:admin && PORT=3000 npm --workspace apps/api run dev",
+    "start": "node apps/api/dist/index.js",
     "dev:web": "npm --workspace apps/web run dev",
+    "dev:admin": "npm --workspace apps/admin run dev",
     "dev:api": "npm --workspace apps/api run dev",
     "build:web": "npm --workspace apps/web run build",
+    "build:admin": "VITE_BASE_PATH=/admin/ npm --workspace apps/admin run build",
+    "build:admin:standalone": "npm --workspace apps/admin run build",
     "build:api": "npm --workspace apps/api run build",
-    "build": "npm run build:web && npm run build:api",
-    "lint": "echo \"(lint not configured yet)\"",
+    "build": "npm run build:web && npm run build:admin && npm run build:api",
+    "test": "npm --workspace apps/api run test",
+    "lint": "npm --workspace apps/api run typecheck",
     "typecheck:api": "npm --workspace apps/api run typecheck"
   },
   "engines": {

@@ -1,18 +1,14 @@
-# Render blueprint for the NovaMine API + Telegram bot.
-# Apply with: render.com → New → Blueprint → connect this repo.
-#
-# Secrets are NOT stored here — fill them in the Render dashboard after the
-# service is created (Environment tab).
+# Render blueprint for the NEXMINE API + Telegram bot (@GetNexMineBot).
+# Apply with: render.com -> New -> Blueprint -> connect this repository.
+# Secrets are configured in the Render dashboard (Environment tab), never committed.
 services:
   - type: web
-    name: novamine-api
+    name: nexmine-api
     runtime: node
-    region: oregon            # change to a region closer to you if you like
-    plan: free                # bump to starter once traffic warrants it
-    rootDir: .                # build from the monorepo root so workspaces resolve
+    region: oregon
+    plan: free
+    rootDir: .
     branch: main
-    # NODE_ENV=production (set below) makes `npm install` skip devDependencies.
-    # We need TypeScript + tsx + @types/* to compile, so force them in.
     buildCommand: npm install --include=dev && npm run build:api
     startCommand: node apps/api/dist/index.js
     healthCheckPath: /health
@@ -25,11 +21,17 @@ services:
       - key: ALLOW_DEV_AUTH
         value: "false"
       - key: PUBLIC_API_URL
-        sync: false           # set to your Render URL after first deploy
+        sync: false           # https://nexmine-api.onrender.com
+      - key: PUBLIC_APP_URL
+        sync: false           # https://your-customer-app.pages.dev
+      - key: ADMIN_APP_URL
+        sync: false           # https://admin.nexmine.com
       - key: BOT_TOKEN
         sync: false
       - key: BOT_USERNAME
-        sync: false
+        value: GetNexMineBot
+      - key: BOT_WELCOME_IMAGE_URL
+        sync: false           # optional HTTPS URL to welcome image
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
       - key: SUPABASE_URL
@@ -38,7 +40,17 @@ services:
         sync: false
       - key: SUPABASE_JWT_SECRET
         sync: false
+      - key: ADMIN_JWT_SECRET
+        generateValue: true
+      - key: ADMIN_SECRET
+        sync: false           # optional break-glass env owner secret
       - key: TON_WALLET_ADDRESS
         sync: false
+      - key: TONCENTER_API_URL
+        value: https://toncenter.com/api/v2
+      - key: TONCENTER_API_KEY
+        sync: false
+      - key: AD_POSTBACK_SECRET
+        sync: false
       - key: CORS_ORIGINS
-        sync: false           # e.g. https://your-app.vercel.app
+        sync: false           # comma-separated: https://app.nexmine.com,https://admin.nexmine.com

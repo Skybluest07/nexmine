@@ -1,94 +1,80 @@
-// Type definitions for @novamine/shared.
-// Hand-written so the runtime stays in plain JS (no build step needed).
+export declare const BRAND: {
+  NAME: string;
+  TAGLINE: string;
+  BOT_USERNAME: string;
+  UNIT_POINTS: string;
+  UNIT_LEGACY: string;
+};
 
-export interface MiningModule {
-  readonly SESSION_DURATION_MS: number;
-  readonly DEFAULT_POWER: number;
-  readonly NOVA_PER_CLAIM: number;
-  hashesPerSession(power: number): number;
-  dailyTon(power: number): number;
-}
-export const MINING: MiningModule;
+export declare const MINING: {
+  SESSION_DURATION_MS: number;
+  DEFAULT_POWER: number;
+  NOVA_PER_CLAIM: number;
+  hashesPerSession(power: number, multiplier?: number): number;
+  dailyTon(power: number, rate?: number, multiplier?: number): number;
+};
 
-export interface SlotsOutcome {
-  reels: [string, string, string];
-  reward: number;
-}
-export interface SlotsModule {
-  readonly SYMBOLS: readonly string[];
-  readonly TRIPLE_REWARDS: Readonly<Record<string, number>>;
-  readonly TWO_MATCH_REWARD: number;
-  readonly COOLDOWN_MIN_SEC: number;
-  readonly COOLDOWN_MAX_SEC: number;
-  rollOutcome(): SlotsOutcome;
-}
-export const SLOTS: SlotsModule;
+export declare const NOVA_POWER_TIERS: Array<{ minNova: number; power: number; label: string }>;
+export declare function miningPowerFromNova(nova: number | null | undefined): number;
+export declare function tierFromNova(nova: number | null | undefined): { minNova: number; power: number; label: string };
 
-export interface DiceModule {
-  readonly REWARDS: Readonly<Record<number, number>>;
+export declare const ADMIN_RATES: {
+  TON_TO_NOVA: number;
+  TON_TO_HASHES: number;
+  novaFromTon(ton: number): number;
+  hashesFromTon(ton: number): number;
+};
+
+export declare const SWAP: {
+  HASH_TO_TON_RATE: number;
+  hashesToTon(hashes: number, rate?: number): number;
+};
+
+export declare const SHOP: {
+  TIERS: Array<{
+    id: string;
+    label: string;
+    novaPower: number;
+    priceTon: number;
+    dailyTon: number;
+    monthTon: number;
+    hot?: boolean;
+  }>;
+};
+
+export declare const SLOTS: {
+  SYMBOLS: string[];
+  TRIPLE_REWARDS: Record<string, number>;
+  TWO_MATCH_REWARD: number;
+  COOLDOWN_MIN_SEC: number;
+  COOLDOWN_MAX_SEC: number;
+  rollOutcome(): { reels: string[]; reward: number };
+};
+
+export declare const DICE: {
+  REWARDS: Record<number, number>;
   rewardFor(value: number): number;
-}
-export const DICE: DiceModule;
+};
 
-export interface ShopTier {
-  id: string;
-  label: string;
-  novaPower: number;
-  priceTon: number;
-  dailyTon: number;
-  monthTon: number;
-  hot?: boolean;
-}
-export interface ShopModule {
-  readonly TIERS: readonly ShopTier[];
-}
-export const SHOP: ShopModule;
+export declare const TASKS: {
+  LIST: Array<{
+    id: string;
+    label: string;
+    description: string;
+    reward: number;
+    action: string;
+    url: string;
+    category: string;
+  }>;
+};
 
-export interface Task {
-  id: string;
-  label: string;
-  reward: number;
-  action: string;
-  url: string;
-}
-export interface TasksModule {
-  readonly LIST: readonly Task[];
-}
-export const TASKS: TasksModule;
+export declare const WITHDRAW: {
+  MIN_TON: number;
+  REQUIRED_ACTIVE_REFERRALS: number;
+  ACTIVE_MIN_DAYS_MINED_THIS_MONTH: number;
+};
 
-export interface SwapModule {
-  readonly HASH_TO_TON_RATE: number;
-  hashesToTon(hashes: number | string): number;
-}
-export const SWAP: SwapModule;
-
-export interface WithdrawModule {
-  readonly MIN_TON: number;
-  readonly REQUIRED_ACTIVE_REFERRALS: number;
-  readonly ACTIVE_MIN_DAYS_MINED_THIS_MONTH: number;
-}
-export const WITHDRAW: WithdrawModule;
-
-export interface AdminRates {
-  readonly TON_TO_NOVA: number;
-  readonly TON_TO_HASHES: number;
-  novaFromTon(ton: number | string): number;
-  hashesFromTon(ton: number | string): number;
-}
-export const ADMIN_RATES: AdminRates;
-
-export interface ReferralMilestone {
-  count: number;
-  reward: number;
-}
-export const REFERRAL_MILESTONES: readonly ReferralMilestone[];
-
-export interface NovaPowerTier {
-  minNova: number;
-  power: number;
-  label: string;
-}
-export const NOVA_POWER_TIERS: readonly NovaPowerTier[];
-
-export function miningPowerFromNova(nova: number | string): number;
-export function tierFromNova(nova: number | string): NovaPowerTier;
+export declare const REFERRAL_MILESTONES: Array<{ count: number; reward: number }>;
+export declare const STREAK_SCHEDULE: Array<{ day: number; nova: number; ton: number }>;
+export declare const ADMIN_PERMISSIONS: string[];
+export declare const DEFAULT_CONFIG: Record<string, any>;

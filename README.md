@@ -1,143 +1,149 @@
-# NovaMine
+# NEXMINE — Mine. Earn. Grow.
 
-A Telegram Mini App for mining NOVA and earning TON. Stack: **Vercel** (web) + **Render** (API + Telegram bot) + **Supabase** (Postgres + Auth + RLS).
+NEXMINE is a Telegram mining platform consisting of three connected applications inside a single monorepo:
 
-```
-┌──────────────┐    ┌──────────────┐    ┌──────────────┐
-│   Telegram   │ ─▶ │  Vercel app  │ ─▶ │  Render API  │ ─▶ Supabase
-│ (Mini App +  │    │  (React UI)  │    │ (Express +   │
-│  bot chat)   │ ◀─ │              │ ◀─ │  grammy bot) │
-└──────────────┘    └──────────────┘    └──────────────┘
-```
+1. **Telegram Bot (`@GetNexMineBot`) & Express API** — `apps/api` (deploy on Render)
+2. **Customer Telegram Mini App** — `apps/web` (deploy on Cloudflare Pages)
+3. **Private Owner Admin Dashboard** — `apps/admin` (deploy on a **separate** Cloudflare Pages project, e.g. `admin.nexmine.com`)
+4. **Shared Constants & Economy Rules** — `packages/shared`
 
-## Repo layout
-
-```
-.
-├── apps/
-│   ├── web/             # Vite + React (deploys to Vercel)
-│   └── api/             # Express + grammy bot in TypeScript (deploys to Render)
-├── packages/
-│   └── shared/          # Economy constants used by both web and api
-├── supabase/
-│   └── migrations/      # SQL schema (0001_init.sql)
-├── render.yaml          # Render Blueprint
-└── package.json         # npm workspaces
-```
-
-## What you (the human) need to do
-
-Work through this checklist. I've left clear placeholders everywhere.
-
-### 1. Telegram bot — @BotFather
-
-1. Open `@BotFather` on Telegram → `/newbot`
-2. Save the **bot token** (e.g. `123456:ABCDEF...`) → goes into `BOT_TOKEN`
-3. Save the **bot username** (e.g. `NovaMineBot`) → goes into `BOT_USERNAME`
-4. Tell BotFather: `/newapp` → choose your bot → upload an icon, set title "NovaMine", URL = your Vercel domain (you'll have it after step 4)
-
-### 2. Supabase
-
-1. Create a new project at https://app.supabase.com
-2. Wait for it to provision, then go to **SQL Editor** → paste `supabase/migrations/0001_init.sql` → **Run**
-3. Project Settings → API → grab these:
-   - `SUPABASE_URL` (Project URL)
-   - `SUPABASE_SERVICE_ROLE_KEY` (`service_role` — secret!)
-   - `VITE_SUPABASE_ANON_KEY` (`anon` / `public`)
-   - `SUPABASE_JWT_SECRET` (Project Settings → API → JWT Settings)
-
-### 3. Render — API + bot
-
-1. Go to https://render.com → **New** → **Blueprint** → connect this repo
-2. It will pick up `render.yaml` and create the `novamine-api` web service
-3. Once created, open the service → **Environment** and fill in:
-   - `BOT_TOKEN`
-   - `BOT_USERNAME`
-   - `SUPABASE_URL`
-   - `SUPABASE_SERVICE_ROLE_KEY`
-   - `SUPABASE_JWT_SECRET`
-   - `TON_WALLET_ADDRESS` (your TON wallet — destination for withdrawals)
-   - `PUBLIC_API_URL` → set this to the Render URL of this service (e.g. `https://novamine-api.onrender.com`)
-   - `CORS_ORIGINS` → set this after step 4 (your Vercel URL)
-4. Trigger a manual deploy. The bot will set its webhook automatically on boot.
-
-### 4. Vercel — Web
-
-1. Go to https://vercel.com → **Add New** → **Project** → import this repo
-2. **Root Directory** → `apps/web`
-3. Framework will auto-detect as Vite. Build command stays default.
-4. Environment Variables:
-   - `VITE_API_BASE_URL` → your Render URL from step 3
-   - `VITE_SUPABASE_URL`
-   - `VITE_SUPABASE_ANON_KEY`
-5. Deploy. Note the Vercel URL.
-6. Go back to **Render** and set `CORS_ORIGINS` to your Vercel URL, redeploy.
-7. Go back to **@BotFather** → `/myapps` → set the Mini App URL to your Vercel URL.
-
-### 5. Test it
-
-- Open `t.me/<your-bot-username>` → tap **/start** → tap the **Open NovaMine** button.
-- The Mini App should load, auth should happen invisibly, and you should see your NOVA balance start at 0.
+> Built on top of the original `novamine-app` fork and upgraded with real ledger accounting, row-level security hardening, TON Center verification, RBAC admin authentication, and live platform configuration.
 
 ---
 
-## Local development
+## Architecture Overview
 
-```bash
-# Install everything
-npm install
-
-# Copy env templates
-cp apps/web/.env.example apps/web/.env
-cp apps/api/.env.example apps/api/.env
-# Fill in .env files with the keys from steps 1-2 above
-
-# Run web (port 5173) and api (port 8080) in separate terminals
-npm run dev:web
-npm run dev:api
+```
+Telegram Users (@GetNexMineBot)
+        │
+        ▼
+Customer Mini App (Cloudflare Pages: apps/web)
+        │  Bearer User JWT
+        ▼
+NEXMINE API + Grammy Bot (Render: apps/api)  ◄── Bearer Admin JWT (separate secret/audience)
+        │                                             ▲
+        ├── Supabase PostgreSQL (Migrations 0001+0002)│
+        ├── TON Center v2 API (incoming tx verify)    │
+        └── Telegram Bot API (webhook + broadcasts)   │
+                                                      │
+Owner Admin Console (Cloudflare Pages: apps/admin ────┘)
 ```
 
-The web app has a **dev mode mock** for Telegram — when running outside Telegram, it injects a fake user (`dev_tester`, id `1000000001`) so you can develop in your browser without ngrok-tunnelling. The API accepts this mock only when `ALLOW_DEV_AUTH=true`. **Never** set that flag in production.
+- **Local / Unified Preview**: On port `3000`, `apps/api` serves the Customer App at `/` and the Owner Admin Dashboard at `/admin/`.
+- **Production**: Deploy `apps/api` on Render, `apps/web` on Cloudflare Pages Project #1, and `apps/admin` on Cloudflare Pages Project #2.
 
-If you want to test inside the real Telegram client during development, you can use ngrok:
+---
 
-```bash
-ngrok http 5173
-# Take the https URL and set it as the Mini App URL in @BotFather temporarily
-```
+## Database Setup (Supabase)
 
-## How the auth flow works
+1. Create a new Supabase project.
+2. Open **SQL Editor** and run migrations in order:
+   - `supabase/migrations/0001_init.sql`
+   - `supabase/migrations/0002_nexmine_upgrade.sql`
+3. Migration `0002_nexmine_upgrade.sql` adds:
+   - `app_config`, `tasks`, `shop_tiers`, `streak_claims`, `milestone_claims`
+   - `ledger_transactions`, `idempotency_keys`, `ad_events`
+   - `admin_users`, `admin_audit_logs`, `announcements`, `announcement_deliveries`
+   - Atomic RPCs: `atomic_swap_hashes_to_ton`, `atomic_request_withdrawal`
+   - `leaderboard_public` view
+   - Security hardening: removes permissive `users_update_own` and `users_select_all_authed` RLS policies and enables RLS on every new table.
+4. Note: When `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are not set (e.g. local preview), the API falls back to an in-memory database stub so all flows can be tested immediately.
 
-1. Telegram opens the Vercel-hosted Mini App and injects `window.Telegram.WebApp.initData` (signed by your bot token).
-2. The web app POSTs `initData` to `POST /auth/telegram` on Render.
-3. The Render API validates the HMAC against `BOT_TOKEN`, upserts the user in Supabase, and mints a JWT signed with `SUPABASE_JWT_SECRET`.
-4. The web app uses that JWT for two things: as a `Bearer` token for the Render API, and as a Supabase session via `supabase.auth.setSession()` so RLS lets the user read their own rows.
-5. All economy mutations (mining, slots, dice, swap, withdraw, task claim, shop buy) go through the Render API — never trusted to the client. RLS in Supabase only allows reads.
+---
 
-## Server-authoritative game economy
+## Environment Variables
 
-| Endpoint | Source of truth |
+### 1. Render (`apps/api` — service `nexmine-api`)
+
+| Variable | Required | Purpose |
+|---|---|---|
+| `NODE_ENV` | Yes | `production` |
+| `PORT` | Yes | `10000` (Render default) |
+| `ALLOW_DEV_AUTH` | Yes | **`false`** in production |
+| `PUBLIC_API_URL` | Yes | e.g. `https://nexmine-api.onrender.com` |
+| `PUBLIC_APP_URL` | Yes | Customer Mini App URL (for bot Launch button) |
+| `ADMIN_APP_URL` | Optional | Separate Admin Dashboard URL (e.g. `https://admin.nexmine.com`) |
+| `CORS_ORIGINS` | Yes | Comma-separated origins: `https://app.nexmine.com,https://admin.nexmine.com` |
+| `BOT_TOKEN` | Yes | Telegram bot token from `@BotFather` for `@GetNexMineBot` |
+| `BOT_USERNAME` | Yes | `GetNexMineBot` |
+| `BOT_WELCOME_IMAGE_URL` | Optional | HTTPS image URL sent on `/start` |
+| `TELEGRAM_WEBHOOK_SECRET` | Yes | Auto-generated secret validating Telegram webhooks |
+| `SUPABASE_URL` | Yes | Supabase project URL |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes | Supabase service-role key (server-side only, NEVER expose in `VITE_*`) |
+| `SUPABASE_JWT_SECRET` | Yes | Supabase JWT secret (signs user JWTs) |
+| `ADMIN_JWT_SECRET` | Yes | Distinct secret for Owner Admin JWTs (audience: `nexmine-admin`) |
+| `ADMIN_SECRET` | Optional | Break-glass env secret for emergency owner login |
+| `TON_WALLET_ADDRESS` | Yes (for shop) | Platform TON receiving wallet |
+| `TONCENTER_API_URL` | Optional | Defaults to `https://toncenter.com/api/v2` |
+| `TONCENTER_API_KEY` | Recommended | TON Center API key for higher rate limits |
+| `AD_POSTBACK_SECRET` | Optional | Secret for server-to-server rewarded ad postbacks |
+
+### 2. Cloudflare Pages Project #1 — Customer Mini App (`apps/web`)
+
+- **Build command**: `npm run build:web`
+- **Build output directory**: `apps/web/dist`
+- **Root directory**: `/` (monorepo root)
+
+| Variable | Purpose |
 |---|---|
-| `POST /mining/start` | Creates a row in `mining_sessions` with `claim_ready_at = now() + 6h` |
-| `POST /mining/claim` | Refuses if `claim_ready_at` is in the future; payout = `MINING.hashesPerSession(power)` |
-| `POST /games/slots/spin` | Refuses if previous spin's `next_available_at` is in the future. Random cooldown 25s–2h. |
-| `POST /games/dice/roll` | DB unique index `(user_id, utc_date)` enforces once-per-day |
-| `POST /swap` | Deducts hashes, credits TON at `SWAP.HASH_TO_TON_RATE` |
-| `POST /withdraw` | Refuses if `ton_balance < 0.8` or `< 5` active referrals |
+| `VITE_API_BASE_URL` | Render API URL (e.g. `https://nexmine-api.onrender.com`) |
+| `VITE_APP_URL` | Public URL of this customer Mini App |
+| `VITE_BOT_USERNAME` | `GetNexMineBot` |
+| `VITE_SUPABASE_URL` | Supabase project URL (optional for realtime balance updates) |
+| `VITE_SUPABASE_ANON_KEY` | Supabase anon/publishable key |
+| `VITE_TON_WALLET_ADDRESS` | Platform TON wallet address (public) |
 
-## Withdrawals
+### 3. Cloudflare Pages Project #2 — Owner Admin Console (`apps/admin`)
 
-For v1, withdrawals are processed manually. When a user requests one, a row is inserted into `withdrawals` with `status='pending'`. You (the admin) review them in the Supabase dashboard and send TON from your wallet, then update the row to `status='sent'` with the `tx_hash`.
+- **Build command**: `npm run build:admin:standalone`
+- **Build output directory**: `apps/admin/dist`
+- **Root directory**: `/` (monorepo root)
 
-A future version will integrate TonConnect / a hot wallet for automatic payout.
+| Variable | Purpose |
+|---|---|
+| `VITE_API_BASE_URL` | Render API URL (e.g. `https://nexmine-api.onrender.com`) |
+| `VITE_BASE_PATH` | `/` (default for dedicated subdomain) |
 
-## Things NOT included yet (v1.1+)
+> **Never** place `SUPABASE_SERVICE_ROLE_KEY`, `BOT_TOKEN`, `ADMIN_SECRET`, or `ADMIN_JWT_SECRET` inside any `VITE_*` variable.
 
-- Real ad-network integration (the rewarded-ad modal in the UI is a self-rendered placeholder).
-- TON on-chain verification of `shop_purchases` (the API records the tx hash but doesn't verify it received funds yet).
-- TonConnect for automatic withdrawals.
-- Background workers for: monthly active-referral recalculation, expired-mining-session cleanup, leaderboard cache.
-- Rate limiting / anti-abuse on the API endpoints.
-- Admin dashboard.
+---
 
-If you want any of these next, just ask.
+## Deploying Each Service
+
+### Render (Backend API + Bot)
+1. Push repository to GitHub (`main` branch).
+2. On Render: **New → Blueprint** and select this repository (`render.yaml`).
+3. Fill in all `sync: false` environment variables in the Render dashboard.
+4. Confirm health check passes at `https://<your-render-service>.onrender.com/health`.
+5. Register your Telegram Mini App URL in `@BotFather` (`/mybots → @GetNexMineBot → Bot Settings → Menu Button`).
+
+### Cloudflare Pages (Customer App)
+1. **Workers & Pages → Create → Pages → Connect to Git**.
+2. Select your repo, branch `main`.
+3. Build command: `npm run build:web` | Output directory: `apps/web/dist`.
+4. Add `VITE_*` variables listed above and deploy.
+
+### Cloudflare Pages (Private Owner Admin Console — `admin.nexmine.com`)
+1. Create a **second** Cloudflare Pages project connected to the same repo.
+2. Build command: `npm run build:admin:standalone` | Output directory: `apps/admin/dist`.
+3. Add `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`.
+4. Go to **Custom Domains → Set up a custom domain → `admin.nexmine.com`** and follow Cloudflare DNS CNAME verification.
+5. Update `CORS_ORIGINS` and `ADMIN_APP_URL` on Render to include `https://admin.nexmine.com`.
+6. Open `https://admin.nexmine.com` once — when no owner exists yet, the **First-Run Owner Setup** form creates the primary `owner` account with an `scrypt`-hashed password and locks further setup attempts.
+
+---
+
+## Local Development & Verification
+
+```bash
+npm install
+npm run build        # Builds apps/web, apps/admin (/admin/), and apps/api
+npm run lint         # Type-checks apps/api
+npm test             # Runs automated integration test suite (apps/api/tests/economy.test.mjs)
+npm run dev          # Serves Customer App (/) + Admin Console (/admin/) + API on port 3000
+```
+
+## Notes on On-Chain Verification & Payouts
+- **Incoming TON Shop Payments**: Verified server-side via TON Center v2 (`getTransactions`). If `TON_WALLET_ADDRESS` is unset or TON Center cannot confirm the tx, the order stays honestly marked `unconfigured` or `pending_verification` — credits are never granted from unverified client hashes.
+- **Withdrawals**: Reviewed manually by an administrator in the Owner Console (`Withdrawals`). Marking a withdrawal **Approved** records the operator-supplied tx hash; **Reject & Refund** restores the user's TON balance atomically with an immutable ledger entry.
+- **Rewarded Ads**: Provider-ready server-side endpoints (`/ads/status`, `/ads/session`, secret-protected `/ads/postback`). No unverified client ad scripts are bundled.

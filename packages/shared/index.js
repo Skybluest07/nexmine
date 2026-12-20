@@ -1,48 +1,46 @@
-// Single source of truth for NovaMine's economy constants.
-// Imported by both apps/web (via Vite) and apps/api (via TypeScript NodeNext).
+// Single source of truth for NEXMINE economy constants & defaults.
+// Imported by apps/web, apps/admin, and apps/api.
 // Keep this file pure (no I/O, no env) so it can run in any environment.
+
+export const BRAND = {
+  NAME: "NEXMINE",
+  TAGLINE: "Mine. Earn. Grow.",
+  BOT_USERNAME: "GetNexMineBot",
+  UNIT_POINTS: "NXP",
+  UNIT_LEGACY: "NOVA",
+};
 
 // ── MINING ───────────────────────────────────────────────────────────────────
 export const MINING = {
-  // Real production duration. Mining session unlocks claim after 24 hours (matches Dulce CANDY loop).
   SESSION_DURATION_MS: 24 * 60 * 60 * 1000,
-  // Default mining power for a brand-new user (Starter tier).
   DEFAULT_POWER: 1000,
-  // NOVA bonus earned every time a user claims a mining session.
   NOVA_PER_CLAIM: 1300,
-  // Hashes earned per session — each tier has its own fixed rate.
-  // These are tuned so each tier hits the target days-to-withdraw.
-  hashesPerSession(power) {
-    // Tier-specific rates (power → hashes/session)
+  hashesPerSession(power, multiplier = 1) {
     const RATES = {
-      1_000:  0.00043458, // Starter  → 40 days to withdraw
-      2_000:  0.00049666, // Rising   → 35 days
-      5_000:  0.00057944, // Advanced → 30 days
-      10_000: 0.00086916, // Master   → 20 days
-      25_000: 0.00115888, // Elite    → 15 days
-      50_000: 0.00173832, // Legendary→ 10 days
+      1_000: 0.00043458,  // Starter  → ~40 days
+      2_000: 0.00049666,  // Rising   → ~35 days
+      5_000: 0.00057944,  // Advanced → ~30 days
+      10_000: 0.00086916, // Master   → ~20 days
+      25_000: 0.00115888, // Elite    → ~15 days
+      50_000: 0.00173832, // Apex     → ~10 days
     };
     const p = Number(power);
-    // Exact match first
-    if (RATES[p] !== undefined) return RATES[p];
-    // Fallback: linear scale from base
-    return +(0.00043458 * (p / 1000)).toFixed(8);
+    const base = RATES[p] !== undefined ? RATES[p] : +(0.00043458 * (p / 1000)).toFixed(8);
+    return +(base * Number(multiplier || 1)).toFixed(8);
   },
-  // Daily TON display (cosmetic only).
-  dailyTon(power) {
-    const hashes = MINING.hashesPerSession(power) * 1; // 1 session/day (24h session)
-    return +(hashes * SWAP.HASH_TO_TON_RATE).toFixed(5);
+  dailyTon(power, rate = SWAP.HASH_TO_TON_RATE, multiplier = 1) {
+    return +(MINING.hashesPerSession(power, multiplier) * Number(rate)).toFixed(5);
   },
 };
 
-// ── NOVA → MINING POWER TIERS ────────────────────────────────────────────────
+// ── POWER TIERS ──────────────────────────────────────────────────────────────
 export const NOVA_POWER_TIERS = [
-  { minNova: 1_000_000, power: 50_000, label: "⚡ Legendary" },
-  { minNova:   500_000, power: 25_000, label: "💎 Elite"     },
-  { minNova:   100_000, power: 10_000, label: "🔮 Master"    },
-  { minNova:    10_000, power:  5_000, label: "🌟 Advanced"  },
-  { minNova:     1_000, power:  2_000, label: "🔥 Rising"    },
-  { minNova:         0, power:  1_000, label: "🪙 Starter"   },
+  { minNova: 1_000_000, power: 50_000, label: "Apex" },
+  { minNova:   500_000, power: 25_000, label: "Elite" },
+  { minNova:   100_000, power: 10_000, label: "Master" },
+  { minNova:    10_000, power:  5_000, label: "Advanced" },
+  { minNova:     1_000, power:  2_000, label: "Rising" },
+  { minNova:         0, power:  1_000, label: "Starter" },
 ];
 
 export function miningPowerFromNova(nova) {
@@ -62,41 +60,43 @@ export function tierFromNova(nova) {
 }
 
 // ── ADMIN AUTO-FILL RATES ─────────────────────────────────────────────────────
-// When admin types a TON amount, NOVA and HASHES auto-fill using these rates.
 export const ADMIN_RATES = {
-  TON_TO_NOVA:   10_000,   // 1 TON = 10,000 NOVA
-  TON_TO_HASHES: 0.08691,  // 1 TON = 0.08691 HASHES (derived from swap rate)
-  novaFromTon:  (ton) => Math.round(Number(ton) * 10_000),
-  hashesFromTon:(ton) => +(Number(ton) * 0.08691).toFixed(8),
+  TON_TO_NOVA: 10_000,
+  TON_TO_HASHES: 0.08691,
+  novaFromTon: (ton) => Math.round(Number(ton) * 10_000),
+  hashesFromTon: (ton) => +(Number(ton) * 0.08691).toFixed(8),
 };
 
 // ── SWAP ─────────────────────────────────────────────────────────────────────
 export const SWAP = {
-  // 1 HASH = 11.5054 TON — tuned so Starter users reach 0.8 TON in 40 days
   HASH_TO_TON_RATE: 11.5054,
-  hashesToTon(hashes) {
-    return +(Number(hashes) * SWAP.HASH_TO_TON_RATE).toFixed(8);
+  hashesToTon(hashes, rate = SWAP.HASH_TO_TON_RATE) {
+    return +(Number(hashes) * Number(rate)).toFixed(8);
   },
 };
 
 // ── SHOP TIERS ───────────────────────────────────────────────────────────────
 export const SHOP = {
   TIERS: [
-    { id: "tier_1k",    label: "1K",    novaPower:    1_000, priceTon:  0.5,  dailyTon: 0.00200, monthTon: 0.06000 },
-    { id: "tier_10k",   label: "10K",   novaPower:   10_000, priceTon:  1.0,  dailyTon: 0.00231, monthTon: 0.06930 },
-    { id: "tier_100k",  label: "100K",  novaPower:  100_000, priceTon:  3.0,  dailyTon: 0.00347, monthTon: 0.10410, hot: true },
-    { id: "tier_500k",  label: "500K",  novaPower:  500_000, priceTon:  8.0,  dailyTon: 0.00463, monthTon: 0.13890 },
-    { id: "tier_1_25m", label: "1.25M", novaPower: 1_250_000, priceTon: 20.0, dailyTon: 0.00694, monthTon: 0.20820 },
-    { id: "tier_8_75m", label: "8.75M", novaPower: 8_750_000, priceTon: 80.0, dailyTon: 0.04861, monthTon: 1.45830 },
+    { id: "tier_1k",    label: "1K Power",    novaPower:     1_000, priceTon:  0.5, dailyTon: 0.00200, monthTon: 0.06000 },
+    { id: "tier_10k",   label: "10K Power",   novaPower:    10_000, priceTon:  1.0, dailyTon: 0.00231, monthTon: 0.06930 },
+    { id: "tier_100k",  label: "100K Power",  novaPower:   100_000, priceTon:  3.0, dailyTon: 0.00347, monthTon: 0.10410, hot: true },
+    { id: "tier_500k",  label: "500K Power",  novaPower:   500_000, priceTon:  8.0, dailyTon: 0.00463, monthTon: 0.13890 },
+    { id: "tier_1_25m", label: "1.25M Power", novaPower: 1_250_000, priceTon: 20.0, dailyTon: 0.00694, monthTon: 0.20820 },
+    { id: "tier_8_75m", label: "8.75M Power", novaPower: 8_750_000, priceTon: 80.0, dailyTon: 0.04861, monthTon: 1.45830 },
   ],
 };
 
 // ── SLOT MACHINE ─────────────────────────────────────────────────────────────
 export const SLOTS = {
-  SYMBOLS: ["⚡", "💎", "🔮", "🌟", "🔥", "🪙"],
+  SYMBOLS: ["N", "X", "M", "Au", "Ti", "Hz"],
   TRIPLE_REWARDS: {
-    "⚡⚡⚡": 25, "💎💎💎": 25, "🔮🔮🔮": 10,
-    "🌟🌟🌟": 10, "🔥🔥🔥": 10, "🪙🪙🪙": 10,
+    "NNN": 25,
+    "XXX": 25,
+    "MMM": 10,
+    "AuAuAu": 10,
+    "TiTiTi": 10,
+    "HzHzHz": 10,
   },
   TWO_MATCH_REWARD: 3,
   COOLDOWN_MIN_SEC: 25,
@@ -105,7 +105,7 @@ export const SLOTS = {
     const r = Math.random();
     let reels;
     if (r < 0.12) {
-      reels = ["⚡", "⚡", "⚡"];
+      reels = ["N", "N", "N"];
     } else if (r < 0.35) {
       const pool = SLOTS.SYMBOLS.slice(1);
       const sym = pool[Math.floor(Math.random() * pool.length)];
@@ -115,8 +115,10 @@ export const SLOTS = {
     }
     const combo = reels.join("");
     let reward = SLOTS.TRIPLE_REWARDS[combo] ?? 0;
-    if (reward === 0 &&
-      (reels[0] === reels[1] || reels[1] === reels[2] || reels[0] === reels[2])) {
+    if (
+      reward === 0 &&
+      (reels[0] === reels[1] || reels[1] === reels[2] || reels[0] === reels[2])
+    ) {
       reward = SLOTS.TWO_MATCH_REWARD;
     }
     return { reels, reward };
@@ -130,16 +132,18 @@ function randSym() {
 // ── DAILY DICE ───────────────────────────────────────────────────────────────
 export const DICE = {
   REWARDS: { 1: 5, 2: 10, 3: 15, 4: 20, 5: 30, 6: 50 },
-  rewardFor(value) { return DICE.REWARDS[value] ?? 0; },
+  rewardFor(value) {
+    return DICE.REWARDS[value] ?? 0;
+  },
 };
 
 // ── TASKS ────────────────────────────────────────────────────────────────────
 export const TASKS = {
   LIST: [
-    { id: "join_channel",        label: "Join NovaMine Channel",   reward: 500,  action: "Join",      url: "https://t.me/NovaMineChannel" },
-    { id: "join_chat",           label: "Join Community Chat",     reward: 500,  action: "Claim",     url: "https://t.me/NovaMineChat" },
-    { id: "start_partner_alpha", label: "Start Partner Bot Alpha", reward: 1000, action: "Start Bot", url: "https://t.me/PartnerAlphaBot" },
-    { id: "start_partner_beta",  label: "Start Partner Bot Beta",  reward: 500,  action: "Start Bot", url: "https://t.me/PartnerBetaBot" },
+    { id: "join_channel", label: "Join NEXMINE Announcements", description: "Stay updated on mining boosts and platform news.", reward: 500, action: "Join", url: "https://t.me/GetNexMineBot", category: "community" },
+    { id: "join_chat", label: "Join Community Group", description: "Connect with active NEXMINE miners.", reward: 500, action: "Join", url: "https://t.me/GetNexMineBot", category: "community" },
+    { id: "start_partner_alpha", label: "Explore Partner Channel", description: "Check out our ecosystem partner update.", reward: 1000, action: "Open", url: "https://t.me/GetNexMineBot", category: "partner" },
+    { id: "start_partner_beta", label: "Share Your Invite Link", description: "Invite friends using your referral link in Friends.", reward: 500, action: "Claim", url: "https://t.me/GetNexMineBot", category: "growth" },
   ],
 };
 
@@ -158,3 +162,83 @@ export const REFERRAL_MILESTONES = [
   { count: 50,  reward: 12000 },
   { count: 100, reward: 24000 },
 ];
+
+// ── DAILY STREAK SCHEDULE (30 days) ──────────────────────────────────────────
+export const STREAK_SCHEDULE = [
+  { day:  1, nova:    10, ton: 0     },
+  { day:  2, nova:     0, ton: 0.005 },
+  { day:  3, nova:    20, ton: 0     },
+  { day:  4, nova:     0, ton: 0.006 },
+  { day:  5, nova:    40, ton: 0     },
+  { day:  6, nova:     0, ton: 0.09  },
+  { day:  7, nova:    80, ton: 0     },
+  { day:  8, nova:     0, ton: 0.003 },
+  { day:  9, nova:   200, ton: 0     },
+  { day: 10, nova:     0, ton: 0.004 },
+  { day: 11, nova:   400, ton: 0     },
+  { day: 12, nova:     0, ton: 0.006 },
+  { day: 13, nova:   500, ton: 0     },
+  { day: 14, nova:     0, ton: 0.009 },
+  { day: 15, nova:   750, ton: 0     },
+  { day: 16, nova:     0, ton: 0.002 },
+  { day: 17, nova:  1200, ton: 0     },
+  { day: 18, nova:     0, ton: 0.01  },
+  { day: 19, nova:  2000, ton: 0     },
+  { day: 20, nova:     0, ton: 0.03  },
+  { day: 21, nova:  3000, ton: 0     },
+  { day: 22, nova:     0, ton: 0.05  },
+  { day: 23, nova:  4000, ton: 0     },
+  { day: 24, nova:     0, ton: 0.005 },
+  { day: 25, nova:  5000, ton: 0     },
+  { day: 26, nova:     0, ton: 0.009 },
+  { day: 27, nova: 10000, ton: 0     },
+  { day: 28, nova:     0, ton: 0.09  },
+  { day: 29, nova:     0, ton: 0.1   },
+  { day: 30, nova: 20000, ton: 0     },
+];
+
+// ── ADMIN PERMISSIONS ────────────────────────────────────────────────────────
+export const ADMIN_PERMISSIONS = [
+  "overview",
+  "users",
+  "mining",
+  "referrals",
+  "withdrawals",
+  "payments",
+  "shop",
+  "rewards",
+  "announcements",
+  "analytics",
+  "admins",
+  "settings",
+];
+
+// ── DEFAULT PLATFORM SETTINGS ────────────────────────────────────────────────
+export const DEFAULT_CONFIG = {
+  platform_name: "NEXMINE",
+  tagline: "Mine. Earn. Grow.",
+  bot_username: "GetNexMineBot",
+  maintenance_mode: false,
+  maintenance_message: "NEXMINE is undergoing scheduled maintenance. Please check back shortly.",
+  mining_enabled: true,
+  mining_session_hours: 24,
+  mining_nova_per_claim: 1300,
+  mining_base_rate_multiplier: 1,
+  games_slots_enabled: true,
+  games_dice_enabled: true,
+  games_max_daily_slot_spins: 20,
+  swap_enabled: true,
+  swap_hash_to_ton_rate: 11.5054,
+  welcome_ton: 1.5,
+  referral_ton: 0.005,
+  referral_nova: 0,
+  referral_active_days_required: 10,
+  min_withdraw_ton: 2.0,
+  withdraw_required_refs: 5,
+  withdrawals_enabled: true,
+  ads_enabled: false,
+  ad_provider: "unconfigured",
+  ad_reward_nova: 25,
+  ad_daily_cap: 5,
+  ad_triggers: { start_mining: false, collect_mining: false, spin_slot: false, dice_roll: false },
+};

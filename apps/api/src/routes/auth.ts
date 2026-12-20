@@ -4,6 +4,8 @@ import { validateInitData } from "../auth/telegram.js";
 import { signUserJwt } from "../auth/jwt.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { requireAuth } from "../middleware/auth.js";
+import { getPlatformConfig } from "../services/configService.js";
+import { recordActivity, recordLedger } from "../services/ledger.js";
 
 export const authRouter = Router();
 
@@ -16,21 +18,27 @@ authRouter.post("/telegram", async (req, res, next) => {
   try {
     const { initData, startParam } = Body.parse(req.body);
     const validated = validateInitData(initData);
-
     const tg = validated.user;
     const ref = startParam ?? validated.startParam ?? null;
     const referrerTelegramId = parseReferral(ref);
 
+    const cfg = await getPlatformConfig();
+    const welcomeTon = Number(cfg.welcome_ton ?? 1.5);
+    const referralTon = Number(cfg.referral_ton ?? 0.005);
+    const referralNova = Number(cfg.referral_nova ?? 0);
+
     const { data: existing, error: selErr } = await supabaseAdmin
       .from("users")
-      .select("id, telegram_id, username, referrer_id")
+      .select("id, telegram_id, username, referrer_id, status, restriction_reason, gift_claimed")
       .eq("telegram_id", tg.id)
       .maybeSingle();
     if (selErr) throw selErr;
 
     let userId: string;
+    let isNewUser = false;
 
     if (!existing) {
+      isNewUser = true;
       let referrerId: string | null = null;
       if (referrerTelegramId && referrerTelegramId !== tg.id) {
         const { data: refUser } = await supabaseAdmin
@@ -41,16 +49,6 @@ authRouter.post("/telegram", async (req, res, next) => {
         referrerId = refUser?.id ?? null;
       }
 
-      // Load reward config from app_config
-      const { data: cfgRows } = await supabaseAdmin
-        .from("app_config")
-        .select("key,value")
-        .in("key", ["welcome_ton", "referral_ton"]);
-      const cfg: Record<string, number> = {};
-      (cfgRows ?? []).forEach((r: any) => { cfg[r.key] = Number(r.value); });
-      const welcomeTon   = cfg.welcome_ton  ?? 1.5;
-      const referralTon  = cfg.referral_ton ?? 0.005;
-
       const { data: inserted, error: insErr } = await supabaseAdmin
         .from("users")
         .insert({
@@ -60,32 +58,90 @@ authRouter.post("/telegram", async (req, res, next) => {
           last_name: tg.last_name ?? null,
           language_code: tg.language_code ?? null,
           photo_url: tg.photo_url ?? null,
+          is_premium: !!tg.is_premium,
           referrer_id: referrerId,
-          ton_balance: welcomeTon,    // welcome gift credited on signup
-          gift_claimed: false,        // tracks whether popup has been shown
+          ton_balance: welcomeTon,
+          gift_claimed: false,
+          status: "active",
         })
         .select("id")
         .single();
       if (insErr) throw insErr;
       userId = inserted.id;
 
+      if (welcomeTon > 0) {
+        await recordLedger({
+          userId,
+          asset: "TON",
+          amount: welcomeTon,
+          balanceAfter: welcomeTon,
+          txType: "welcome_bonus",
+          description: "Welcome bonus on signup",
+          idempotencyKey: `welcome:${userId}`,
+        });
+      }
+
       if (referrerId) {
-        try {
-          await supabaseAdmin
-            .from("referrals")
-            .insert({ referrer_id: referrerId, referred_id: userId, status: "pending" });
-          // Credit referral bonus to referrer
-          const { data: referrer } = await supabaseAdmin
-            .from("users").select("ton_balance").eq("id", referrerId).single();
-          if (referrer) {
-            await supabaseAdmin
+        const { error: refInsErr } = await supabaseAdmin.from("referrals").insert({
+          referrer_id: referrerId,
+          referred_id: userId,
+          status: "pending",
+          ton_earned: referralTon,
+          nova_earned: referralNova,
+        });
+        if (!refInsErr) {
+          if (referralTon > 0) {
+            const { data: referrer } = await supabaseAdmin
               .from("users")
-              .update({ ton_balance: Number(referrer.ton_balance) + referralTon })
-              .eq("id", referrerId);
+              .select("ton_balance")
+              .eq("id", referrerId)
+              .maybeSingle();
+            if (referrer) {
+              const nextTon = +(Number(referrer.ton_balance ?? 0) + referralTon).toFixed(9);
+              await supabaseAdmin.from("users").update({ ton_balance: nextTon }).eq("id", referrerId);
+              await recordLedger({
+                userId: referrerId,
+                asset: "TON",
+                amount: referralTon,
+                balanceAfter: nextTon,
+                txType: "referral_bonus",
+                referenceType: "user",
+                referenceId: userId,
+                description: "Referral signup bonus",
+                idempotencyKey: `ref_signup_ton:${referrerId}:${userId}`,
+              });
+            }
           }
-        } catch (_) { /* ignore duplicate */ }
+          if (referralNova > 0) {
+            const { data: novaAfter } = await supabaseAdmin.rpc("increment_user_nova", {
+              p_user_id: referrerId,
+              p_amount: referralNova,
+            });
+            await recordLedger({
+              userId: referrerId,
+              asset: "NOVA",
+              amount: referralNova,
+              balanceAfter: novaAfter != null ? Number(novaAfter) : null,
+              txType: "referral_bonus",
+              referenceType: "user",
+              referenceId: userId,
+              description: "Referral signup NXP bonus",
+              idempotencyKey: `ref_signup_nova:${referrerId}:${userId}`,
+            });
+          }
+          await recordActivity(referrerId, "invite", { label: tg.username ?? tg.first_name ?? "New miner" });
+        }
       }
     } else {
+      if (existing.status && existing.status !== "active") {
+        return res.status(403).json({
+          error:
+            existing.status === "banned"
+              ? "This account has been permanently restricted."
+              : "This account is temporarily suspended.",
+          reason: existing.restriction_reason ?? null,
+        });
+      }
       userId = existing.id;
       await supabaseAdmin
         .from("users")
@@ -105,28 +161,18 @@ authRouter.post("/telegram", async (req, res, next) => {
       username: tg.username,
     });
 
-    // Fetch gift_claimed flag and welcome amount to send to frontend.
-    // FIX: for brand-new users we already know gift_claimed is false — don't
-    // rely on the re-read which can race and return the wrong value.
     const { data: freshUser } = await supabaseAdmin
       .from("users")
-      .select("gift_claimed, ton_balance")
+      .select("gift_claimed, ton_balance, status")
       .eq("id", userId)
       .single();
-
-    const { data: welcomeCfg } = await supabaseAdmin
-      .from("app_config").select("value").eq("key", "welcome_ton").maybeSingle();
-    const welcomeTonAmount = Number(welcomeCfg?.value ?? 1.5);
 
     res.json({
       accessToken,
       refreshToken: accessToken,
-      isNewUser: !existing,
-      welcomeTon: welcomeTonAmount,
-      // FIX: new users always get false (gift not yet claimed), regardless of
-      // whether the re-read raced. Existing users fall back to true (safe —
-      // suppresses the popup if the read somehow fails).
-      giftClaimed: existing ? (freshUser?.gift_claimed ?? true) : false,
+      isNewUser,
+      welcomeTon,
+      giftClaimed: isNewUser ? false : Boolean(freshUser?.gift_claimed ?? true),
       user: {
         id: userId,
         telegramId: tg.id,
@@ -149,14 +195,12 @@ function parseReferral(raw: string | null | undefined): number | null {
   return Number.isFinite(id) ? id : null;
 }
 
-// ── POST /auth/claim-gift ─────────────────────────────────────────────────────
-// Marks the welcome gift popup as seen so it never shows again.
 authRouter.post("/claim-gift", requireAuth, async (req: any, res, next) => {
   try {
     const userId = req.auth!.sub;
-    await supabaseAdmin.from("users")
-      .update({ gift_claimed: true })
-      .eq("id", userId);
+    await supabaseAdmin.from("users").update({ gift_claimed: true }).eq("id", userId);
     res.json({ ok: true });
-  } catch (err) { next(err); }
+  } catch (err) {
+    next(err);
+  }
 });

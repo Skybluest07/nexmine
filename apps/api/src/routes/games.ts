@@ -2,20 +2,45 @@ import { Router } from "express";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { SLOTS, DICE } from "@novamine/shared";
+import { getPlatformConfig } from "../services/configService.js";
+import { recordActivity, recordLedger } from "../services/ledger.js";
 
 export const gamesRouter = Router();
 
 gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
+    const cfg = await getPlatformConfig();
 
-    const { data: lastSpin } = await supabaseAdmin
-      .from("slot_spins")
-      .select("next_available_at")
-      .eq("user_id", userId)
-      .order("spun_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    if (cfg.maintenance_mode) {
+      return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+    }
+    if (cfg.games_slots_enabled === false) {
+      return res.status(403).json({ error: "Slots are currently disabled." });
+    }
+
+    const startOfUtcDay = new Date();
+    startOfUtcDay.setUTCHours(0, 0, 0, 0);
+    const maxDaily = Math.max(1, Number(cfg.games_max_daily_slot_spins ?? 20));
+
+    const [{ data: lastSpin }, { count: todaySpins }] = await Promise.all([
+      supabaseAdmin
+        .from("slot_spins")
+        .select("next_available_at")
+        .eq("user_id", userId)
+        .order("spun_at", { ascending: false })
+        .limit(1)
+        .maybeSingle(),
+      supabaseAdmin
+        .from("slot_spins")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", userId)
+        .gte("spun_at", startOfUtcDay.toISOString()),
+    ]);
+
+    if ((todaySpins ?? 0) >= maxDaily) {
+      return res.status(429).json({ error: `Daily spin limit reached (${maxDaily}/day).` });
+    }
 
     if (lastSpin?.next_available_at && new Date(lastSpin.next_available_at).getTime() > Date.now()) {
       return res.status(429).json({
@@ -31,38 +56,57 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
     const now = new Date();
     const nextAvailableAt = new Date(now.getTime() + cooldownSec * 1000);
 
-    await supabaseAdmin.from("slot_spins").insert({
-      user_id: userId,
-      reels: outcome.reels,
-      reward: outcome.reward,
-      spun_at: now.toISOString(),
-      next_available_at: nextAvailableAt.toISOString(),
-    });
+    const { data: spinRow } = await supabaseAdmin
+      .from("slot_spins")
+      .insert({
+        user_id: userId,
+        reels: outcome.reels,
+        reward: outcome.reward,
+        spun_at: now.toISOString(),
+        next_available_at: nextAvailableAt.toISOString(),
+      })
+      .select("id")
+      .maybeSingle();
 
+    let nextNova: number | null = null;
     if (outcome.reward > 0) {
-      const { error: rpcError } = await supabaseAdmin.rpc("increment_user_nova", {
+      const { data: novaData, error: rpcError } = await supabaseAdmin.rpc("increment_user_nova", {
         p_user_id: userId,
         p_amount: outcome.reward,
       });
       if (rpcError) {
-        // Fallback: manual increment if RPC doesn't exist yet
         const { data: user } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
         if (user) {
-          await supabaseAdmin.from("users")
-            .update({ nova: Number(user.nova) + outcome.reward })
-            .eq("id", userId);
+          nextNova = Number(user.nova ?? 0) + outcome.reward;
+          await supabaseAdmin.from("users").update({ nova: nextNova }).eq("id", userId);
         }
+      } else {
+        nextNova = Number(novaData);
       }
+
+      await recordLedger({
+        userId,
+        asset: "NOVA",
+        amount: outcome.reward,
+        balanceAfter: nextNova,
+        txType: "slot_win",
+        referenceType: "slot_spin",
+        referenceId: spinRow?.id,
+        description: `Slot win (${outcome.reels.join(" ")})`,
+      });
+      await recordActivity(userId, "spin", { reward: outcome.reward });
     }
 
-    // Return updated nova balance so frontend stays in sync
-    const { data: updated } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
+    if (nextNova == null) {
+      const { data: updated } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
+      nextNova = updated ? Number(updated.nova ?? 0) : null;
+    }
 
     res.json({
       reels: outcome.reels,
       reward: outcome.reward,
       nextAvailableAt: nextAvailableAt.toISOString(),
-      nova: updated?.nova ?? null,
+      nova: nextNova,
     });
   } catch (err) {
     next(err);
@@ -72,6 +116,14 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
 gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
+    const cfg = await getPlatformConfig();
+
+    if (cfg.maintenance_mode) {
+      return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+    }
+    if (cfg.games_dice_enabled === false) {
+      return res.status(403).json({ error: "Daily dice is currently disabled." });
+    }
 
     const startOfUtcDay = new Date();
     startOfUtcDay.setUTCHours(0, 0, 0, 0);
@@ -87,33 +139,52 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
     const value = 1 + Math.floor(Math.random() * 6);
     const reward = DICE.rewardFor(value);
 
-    await supabaseAdmin.from("dice_rolls").insert({
-      user_id: userId,
-      value,
-      reward,
-      rolled_at: new Date().toISOString(),
-    });
+    const { data: diceRow } = await supabaseAdmin
+      .from("dice_rolls")
+      .insert({
+        user_id: userId,
+        value,
+        reward,
+        rolled_at: new Date().toISOString(),
+      })
+      .select("id")
+      .maybeSingle();
 
+    let nextNova: number | null = null;
     if (reward > 0) {
-      const { error: rpcError } = await supabaseAdmin.rpc("increment_user_nova", {
+      const { data: novaData, error: rpcError } = await supabaseAdmin.rpc("increment_user_nova", {
         p_user_id: userId,
         p_amount: reward,
       });
       if (rpcError) {
-        // Fallback: manual increment if RPC doesn't exist yet
         const { data: user } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
         if (user) {
-          await supabaseAdmin.from("users")
-            .update({ nova: Number(user.nova) + reward })
-            .eq("id", userId);
+          nextNova = Number(user.nova ?? 0) + reward;
+          await supabaseAdmin.from("users").update({ nova: nextNova }).eq("id", userId);
         }
+      } else {
+        nextNova = Number(novaData);
       }
+
+      await recordLedger({
+        userId,
+        asset: "NOVA",
+        amount: reward,
+        balanceAfter: nextNova,
+        txType: "dice_roll",
+        referenceType: "dice_roll",
+        referenceId: diceRow?.id,
+        description: `Daily dice roll (${value})`,
+      });
+      await recordActivity(userId, "dice", { value, reward });
     }
 
-    // Return updated nova balance so frontend stays in sync
-    const { data: updated } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
+    if (nextNova == null) {
+      const { data: updated } = await supabaseAdmin.from("users").select("nova").eq("id", userId).single();
+      nextNova = updated ? Number(updated.nova ?? 0) : null;
+    }
 
-    res.json({ value, reward, nova: updated?.nova ?? null });
+    res.json({ value, reward, nova: nextNova });
   } catch (err) {
     next(err);
   }

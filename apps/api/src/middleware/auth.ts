@@ -1,16 +1,38 @@
-// Auth middleware — extracts Bearer token, verifies it, attaches req.auth.
 import { verifyUserJwt } from "../auth/jwt.js";
+import { supabaseAdmin } from "../lib/supabase.js";
 
-export function requireAuth(req: any, res: any, next: any) {
+export async function requireAuth(req: any, res: any, next: any) {
   const header = (req.headers.authorization as string) ?? "";
   const m = /^Bearer\s+(.+)$/i.exec(header);
   if (!m) {
     return res.status(401).json({ error: "Missing Bearer token" });
   }
   try {
-    req.auth = verifyUserJwt(m[1]);
+    const decoded = verifyUserJwt(m[1]);
+    req.auth = decoded;
+
+    // Enforce account status on the server so suspended/banned accounts cannot mutate economy state
+    const { data: user } = await supabaseAdmin
+      .from("users")
+      .select("id, status, restriction_reason")
+      .eq("id", decoded.sub)
+      .maybeSingle();
+
+    if (!user) {
+      return res.status(401).json({ error: "Account not found" });
+    }
+    if (user.status && user.status !== "active") {
+      return res.status(403).json({
+        error:
+          user.status === "banned"
+            ? "Account has been permanently restricted."
+            : "Account is temporarily suspended.",
+        reason: user.restriction_reason ?? null,
+        status: user.status,
+      });
+    }
     next();
-  } catch (err) {
+  } catch {
     return res.status(401).json({ error: "Invalid or expired token" });
   }
 }

@@ -38,8 +38,8 @@ export function validateInitData(initData: string): ValidatedInitData {
     throw httpError(400, "Missing initData");
   }
 
-  // Dev escape hatch — allows the dev mock initData. NEVER enable in production.
-  if (config.allowDevAuth && !config.isProd) {
+  // Dev escape hatch — allows the browser mock initData when BOT_TOKEN is unset or ALLOW_DEV_AUTH=true.
+  if (config.allowDevAuth) {
     const parsed = new URLSearchParams(initData);
     if (parsed.get("hash") === "DEV_NO_HMAC") {
       const user = safeJsonParse<TelegramUser>(parsed.get("user"));

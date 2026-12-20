@@ -1,32 +1,62 @@
-// Supabase browser client. We use the anon key + a JWT minted by our Render API
-// (which validates Telegram initData server-side). RLS policies enforce that
-// users can only read/write rows tied to their auth.uid().
+// Supabase browser client. We use the anon key + a JWT minted by our API
+// (which validates Telegram initData server-side). When env vars are not set,
+// a safe no-op stub is exported so the app runs cleanly without external keys.
 import { createClient } from "@supabase/supabase-js";
 
 const url = import.meta.env.VITE_SUPABASE_URL;
 const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
-if (!url || !anonKey) {
+const hasSupabaseConfig = Boolean(url && anonKey);
+
+if (!hasSupabaseConfig) {
   console.warn(
-    "[novamine] Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY — Supabase client will not work until you set them in apps/web/.env"
+    "[novamine] Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY — using no-op Supabase client stub"
   );
 }
 
-export const supabase = createClient(url ?? "https://placeholder.supabase.co", anonKey ?? "placeholder", {
-  auth: {
-    persistSession: true,
-    autoRefreshToken: true,
-    storageKey: "novamine.auth",
-    // We sign in with a custom JWT minted by our API (not email/password)
-    detectSessionInUrl: false,
-  },
-});
+function createNoopClient() {
+  const noopChannel = {
+    on() {
+      return noopChannel;
+    },
+    subscribe() {
+      return noopChannel;
+    },
+  };
+  return {
+    auth: {
+      async setSession() {
+        return { data: { session: null, user: null }, error: null };
+      },
+      async getSession() {
+        return { data: { session: null }, error: null };
+      },
+    },
+    channel() {
+      return noopChannel;
+    },
+    removeChannel() {},
+  };
+}
+
+export const supabase = hasSupabaseConfig
+  ? createClient(url, anonKey, {
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        storageKey: "novamine.auth",
+        // We sign in with a custom JWT minted by our API (not email/password)
+        detectSessionInUrl: false,
+      },
+    })
+  : createNoopClient();
 
 /**
  * Set the Supabase session using a JWT minted by our backend.
  * The JWT must be signed with the project's JWT secret so RLS can read auth.uid().
  */
 export async function setSupabaseSession(accessToken, refreshToken) {
+  if (!hasSupabaseConfig) return { session: null, user: null };
   const { data, error } = await supabase.auth.setSession({
     access_token: accessToken,
     refresh_token: refreshToken ?? accessToken, // refresh equals access for now; rotated later

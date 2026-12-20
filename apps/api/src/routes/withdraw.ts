@@ -3,36 +3,43 @@ import { z } from "zod";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { WITHDRAW } from "@novamine/shared";
+import { getPlatformConfig } from "../services/configService.js";
+import { checkIdempotency, recordLedger, storeIdempotency } from "../services/ledger.js";
 
 export const withdrawRouter = Router();
 
 const Body = z.object({
   amount: z.number().positive().finite(),
-  walletAddress: z.string().min(10).max(100),
+  walletAddress: z.string().trim().min(10).max(120),
 });
 
 withdrawRouter.post("/", requireAuth, async (req, res, next) => {
   try {
-    const { amount, walletAddress } = Body.parse(req.body);
     const userId = (req as any).auth!.sub;
+    const idemKey = (req.headers["x-idempotency-key"] as string | undefined) || undefined;
 
-    // Read min withdrawal from app_config (admin-controlled), fall back to shared constant
-    const { data: minCfg } = await supabaseAdmin
-      .from("app_config").select("value").eq("key", "min_withdraw_ton").maybeSingle();
-    const minWithdraw = Number(minCfg?.value ?? WITHDRAW.MIN_TON);
+    const cached = await checkIdempotency(idemKey, userId, "withdraw");
+    if (cached) return res.status(cached.statusCode).json(cached.body);
+
+    const cfg = await getPlatformConfig();
+    if (cfg.maintenance_mode) {
+      return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+    }
+    if (cfg.withdrawals_enabled === false) {
+      return res.status(403).json({ error: "Withdrawals are temporarily paused." });
+    }
+
+    const { amount, walletAddress } = Body.parse(req.body);
+
+    if (!/^(UQ|EQ|kQ|0Q)[A-Za-z0-9_-]{30,80}$/.test(walletAddress) && !/^0:[a-fA-F0-9]{64}$/.test(walletAddress)) {
+      return res.status(400).json({ error: "Please provide a valid TON wallet address (UQ..., EQ..., or raw format)." });
+    }
+
+    const minWithdraw = Number(cfg.min_withdraw_ton ?? WITHDRAW.MIN_TON);
+    const requiredRefs = Number(cfg.withdraw_required_refs ?? WITHDRAW.REQUIRED_ACTIVE_REFERRALS);
 
     if (amount < minWithdraw) {
       return res.status(400).json({ error: `Minimum withdrawal is ${minWithdraw} TON` });
-    }
-
-    const { data: user, error } = await supabaseAdmin
-      .from("users")
-      .select("ton_balance")
-      .eq("id", userId)
-      .single();
-    if (error) throw error;
-    if (Number(user.ton_balance) < amount) {
-      return res.status(400).json({ error: "Insufficient TON balance" });
     }
 
     const { count: qualified } = await supabaseAdmin
@@ -41,41 +48,49 @@ withdrawRouter.post("/", requireAuth, async (req, res, next) => {
       .eq("referrer_id", userId)
       .eq("status", "active");
 
-    if ((qualified ?? 0) < WITHDRAW.REQUIRED_ACTIVE_REFERRALS) {
+    if ((qualified ?? 0) < requiredRefs) {
       return res.status(403).json({
-        error: "Need more active referrals",
-        required: WITHDRAW.REQUIRED_ACTIVE_REFERRALS,
+        error: `You need ${requiredRefs} active referrals to withdraw.`,
+        required: requiredRefs,
         current: qualified ?? 0,
       });
     }
 
-    const { data: updated, error: upErr } = await supabaseAdmin
-      .from("users")
-      .update({ ton_balance: Number(user.ton_balance) - amount })
-      .eq("id", userId)
-      .select("ton_balance")
-      .single();
-    if (upErr) throw upErr;
-
-    const { data: withdrawal, error: wErr } = await supabaseAdmin
-      .from("withdrawals")
-      .insert({
-        user_id: userId,
-        amount_ton: amount,
-        wallet_address: walletAddress,
-        status: "pending",
-        requested_at: new Date().toISOString(),
-      })
-      .select("id, status, requested_at")
-      .single();
-    if (wErr) throw wErr;
-
-    res.json({
-      withdrawalId: withdrawal.id,
-      status: withdrawal.status,
-      requestedAt: withdrawal.requested_at,
-      newTonBalance: updated.ton_balance,
+    const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc("atomic_request_withdrawal", {
+      p_user_id: userId,
+      p_amount: amount,
+      p_wallet: walletAddress,
+      p_idem: idemKey ?? null,
     });
+
+    if (rpcErr || !rpcRes || !rpcRes[0]) {
+      return res.status(400).json({ error: rpcErr?.message ?? "Insufficient TON balance" });
+    }
+
+    const withdrawalId = rpcRes[0].withdrawal_id;
+    const newTonBalance = Number(rpcRes[0].new_ton);
+
+    await recordLedger({
+      userId,
+      asset: "TON",
+      amount: -amount,
+      balanceAfter: newTonBalance,
+      txType: "withdraw_debit",
+      referenceType: "withdrawal",
+      referenceId: withdrawalId,
+      idempotencyKey: idemKey ? `withdraw:${idemKey}` : undefined,
+      description: `Withdrawal request to ${walletAddress.slice(0, 8)}…`,
+    });
+
+    const body = {
+      withdrawalId,
+      status: "pending",
+      requestedAt: new Date().toISOString(),
+      newTonBalance,
+      note: "Manual admin payout review — not automated on-chain.",
+    };
+    await storeIdempotency(idemKey, userId, "withdraw", 200, body);
+    res.json(body);
   } catch (err) {
     next(err);
   }
