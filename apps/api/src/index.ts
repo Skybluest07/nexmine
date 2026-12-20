@@ -22,7 +22,7 @@ import { tasksRouter } from "./routes/tasks.js";
 import { adsRouter } from "./routes/ads.js";
 import { errorHandler } from "./middleware/error.js";
 import { rateLimit } from "./middleware/rateLimit.js";
-import { startBot, getBot } from "./bot/index.js";
+import { attachTelegramWebhook, startBot, getBot } from "./bot/index.js";
 import { isUsingMockDb } from "./lib/supabase.js";
 import { getPlatformConfig } from "./services/configService.js";
 import { updateReferralStatus } from "./cron/updateReferralStatus.js";
@@ -77,8 +77,10 @@ app.get("/health", (_req, res) =>
   res.json({
     ok: true,
     service: "nexmine-api",
+    commit: config.commit,
     db: isUsingMockDb ? "memory" : "supabase",
     bot: getBot() ? "active" : "unconfigured",
+    webhookConfigured: Boolean(config.isProd && config.bot.token && /^https:\/\//i.test(config.bot.publicUrl)),
     tonVerify: config.ton.walletAddress ? "configured" : "unconfigured",
     ts: Date.now(),
   })
@@ -118,6 +120,9 @@ app.use("/ads", generalLimit, adsRouter);
 
 // Separate Owner Admin Dashboard API
 app.use("/api/admin", generalLimit, adminRouter);
+
+// Mount Telegram webhook synchronously before catch-all static routes & error handler
+attachTelegramWebhook(app);
 
 // Serve standalone Owner Admin Dashboard bundle at /admin (for unified preview)
 if (adminDistDir) {

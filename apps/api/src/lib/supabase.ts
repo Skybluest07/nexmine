@@ -195,8 +195,11 @@ function createMockSupabase() {
         return "Duplicate ledger idempotency key";
       }
     }
-    if (table === "admin_users" && item.email) {
-      if (rows.some((r) => String(r.email).toLowerCase() === String(item.email).toLowerCase())) {
+    if (table === "admin_users") {
+      if (item.role === "owner" && rows.some((r) => r.role === "owner")) {
+        return "Owner account has already been initialized";
+      }
+      if (item.email && rows.some((r) => String(r.email).toLowerCase() === String(item.email).toLowerCase())) {
         return "Email already registered";
       }
     }

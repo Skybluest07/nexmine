@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "npm run build:web && npm run build:admin && PORT=3000 npm --workspace apps/api run dev",
+    "dev": "node scripts/dev.mjs",
     "start": "node apps/api/dist/index.js",
     "dev:web": "npm --workspace apps/web run dev",
     "dev:admin": "npm --workspace apps/admin run dev",
@@ -19,6 +19,7 @@
     "build:api": "npm --workspace apps/api run build",
     "build": "npm run build:web && npm run build:admin && npm run build:api",
     "test": "npm --workspace apps/api run test",
+    "webhook:sync": "node scripts/register-telegram-webhook.mjs",
     "lint": "npm --workspace apps/api run typecheck",
     "typecheck:api": "npm --workspace apps/api run typecheck"
   },

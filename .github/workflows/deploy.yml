@@ -1,0 +1,360 @@
+name: NEXMINE Automated Production Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      force_all:
+        description: "Deploy all services even if unchanged"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# Never run concurrent migrations or cancel an in-flight production deployment.
+concurrency:
+  group: nexmine-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: 1. Typecheck, Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --include=dev --no-audit --no-fund
+
+      - name: Typecheck API
+        run: npm run lint
+
+      - name: Build Web, Admin & API
+        run: npm run build
+
+      - name: Run integration tests
+        run: npm test
+
+  detect-changes:
+    name: 2. Detect Changed Services
+    runs-on: ubuntu-latest
+    outputs:
+      migrations: ${{ steps.filter.outputs.migrations }}
+      api: ${{ steps.filter.outputs.api }}
+      web: ${{ steps.filter.outputs.web }}
+      admin: ${{ steps.filter.outputs.admin }}
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Compute changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_ALL: ${{ github.event.inputs.force_all || 'true' }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_ALL" = "true" ]; then
+            echo "migrations=true" >> "$GITHUB_OUTPUT"
+            echo "api=true" >> "$GITHUB_OUTPUT"
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "admin=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "migrations=true" >> "$GITHUB_OUTPUT"
+            echo "api=true" >> "$GITHUB_OUTPUT"
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "admin=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED="$(git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" || true)"
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          has_match() {
+            echo "$CHANGED" | grep -Eq "$1" && echo "true" || echo "false"
+          }
+
+          MIGRATIONS=$(has_match '^(supabase/|supabase/migrations/)')
+          API=$(has_match '^(apps/api/|packages/shared/|package\.json$|render\.yaml$|scripts/register-telegram-webhook\.mjs$)')
+          WEB=$(has_match '^(apps/web/|packages/shared/|package\.json$)')
+          ADMIN=$(has_match '^(apps/admin/|packages/shared/|package\.json$)')
+
+          echo "migrations=$MIGRATIONS" >> "$GITHUB_OUTPUT"
+          echo "api=$API" >> "$GITHUB_OUTPUT"
+          echo "web=$WEB" >> "$GITHUB_OUTPUT"
+          echo "admin=$ADMIN" >> "$GITHUB_OUTPUT"
+
+  migrate-db:
+    name: 3. Apply Supabase Migrations
+    needs: [ci, detect-changes]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Supabase secrets are configured
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          MISSING=""
+          [ -z "$SUPABASE_ACCESS_TOKEN" ] && MISSING="$MISSING SUPABASE_ACCESS_TOKEN"
+          [ -z "$SUPABASE_PROJECT_REF" ] && MISSING="$MISSING SUPABASE_PROJECT_REF"
+          [ -z "$SUPABASE_DB_PASSWORD" ] && MISSING="$MISSING SUPABASE_DB_PASSWORD"
+          if [ -n "$MISSING" ]; then
+            echo "::error::Missing required Supabase GitHub Secrets:$MISSING"
+            exit 1
+          fi
+
+      - name: Setup Supabase CLI
+        uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Link Supabase project and push pending migrations
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+        run: |
+          supabase link --project-ref "$SUPABASE_PROJECT_REF" --password "$SUPABASE_DB_PASSWORD"
+          echo "--- Migrations before push ---"
+          supabase migration list --linked || true
+          echo "--- Applying pending migrations ---"
+          supabase db push --linked --yes
+          echo "--- Migrations after push ---"
+          supabase migration list --linked
+
+  deploy-api:
+    name: 4. Deploy Backend API & Bot (Render)
+    needs: [migrate-db, detect-changes]
+    if: |
+      !cancelled() &&
+      needs.migrate-db.result == 'success' &&
+      (needs.detect-changes.outputs.api == 'true' || needs.detect-changes.outputs.migrations == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Trigger Render deployment hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          PUBLIC_API_URL: ${{ secrets.PUBLIC_API_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ] || [ -z "$PUBLIC_API_URL" ]; then
+            echo "::error::Missing RENDER_DEPLOY_HOOK_URL or PUBLIC_API_URL secret."
+            exit 1
+          fi
+          case "$RENDER_DEPLOY_HOOK_URL" in
+            https://api.render.com/deploy/*) ;;
+            *)
+              echo "::error::RENDER_DEPLOY_HOOK_URL must be a valid https://api.render.com/deploy/... URL."
+              exit 1
+              ;;
+          esac
+          HTTP_CODE=$(curl -sS -o /tmp/render_deploy.json -w "%{http_code}" -X POST "$RENDER_DEPLOY_HOOK_URL")
+          echo "Render deploy hook HTTP status: $HTTP_CODE"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Render deploy trigger failed with HTTP $HTTP_CODE"
+            exit 1
+          fi
+
+      - name: Wait for Render health check on new commit
+        env:
+          PUBLIC_API_URL: ${{ secrets.PUBLIC_API_URL }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          HEALTH_URL="${PUBLIC_API_URL%/}/health"
+          echo "Polling $HEALTH_URL for commit $EXPECTED_COMMIT..."
+          # Give Render a moment to queue the new build
+          sleep 15
+          for i in $(seq 1 40); do
+            BODY=$(curl -sS --max-time 10 "$HEALTH_URL" || true)
+            OK=$(echo "$BODY" | node -e 'try{const d=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(d.ok===true?"yes":"no")}catch{console.log("no")}')
+            COMMIT=$(echo "$BODY" | node -e 'try{const d=JSON.parse(require("fs").readFileSync(0,"utf8"));console.log(d.commit||"")}catch{console.log("")}')
+            echo "Attempt $i/40: ok=$OK commit=${COMMIT:0:12}"
+            if [ "$OK" = "yes" ] && [ "$COMMIT" = "$EXPECTED_COMMIT" ]; then
+              echo "Backend deployment verified on exact commit $EXPECTED_COMMIT."
+              exit 0
+            fi
+            if [ "$OK" = "yes" ] && [ "$COMMIT" = "local" ] && [ "$i" -ge 8 ]; then
+              echo "Backend is healthy (commit metadata not reported by host)."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Timed out waiting for Render backend to become healthy on commit $EXPECTED_COMMIT."
+          exit 1
+
+  sync-telegram-webhook:
+    name: 5. Register & Verify Telegram Webhook
+    needs: [deploy-api]
+    if: |
+      !cancelled() &&
+      needs.deploy-api.result == 'success'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Register and verify webhook with Telegram Bot API
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          PUBLIC_API_URL: ${{ secrets.PUBLIC_API_URL }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+        run: node scripts/register-telegram-webhook.mjs
+
+  deploy-web:
+    name: 6a. Deploy Customer Mini App (Cloudflare Pages)
+    needs: [migrate-db, deploy-api, detect-changes]
+    if: |
+      !cancelled() &&
+      needs.migrate-db.result == 'success' &&
+      (needs.deploy-api.result == 'success' || needs.deploy-api.result == 'skipped') &&
+      (needs.detect-changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --include=dev --no-audit --no-fund
+
+      - name: Build Customer Mini App
+        env:
+          VITE_API_BASE_URL: ${{ secrets.PUBLIC_API_URL }}
+          VITE_APP_URL: ${{ secrets.PUBLIC_APP_URL }}
+          VITE_BOT_USERNAME: ${{ secrets.BOT_USERNAME || 'GetNexMineBot' }}
+          VITE_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+          VITE_TON_WALLET_ADDRESS: ${{ secrets.TON_WALLET_ADDRESS }}
+        run: npm run build:web
+
+      - name: Deploy Customer Mini App to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/web/dist --project-name=${{ secrets.CLOUDFLARE_WEB_PROJECT }} --branch=main
+
+      - name: Verify Customer Mini App responds HTTP 200
+        env:
+          PUBLIC_APP_URL: ${{ secrets.PUBLIC_APP_URL }}
+        run: |
+          if [ -n "$PUBLIC_APP_URL" ]; then
+            CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$PUBLIC_APP_URL")
+            echo "Customer Mini App status: $CODE"
+            [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ]
+          fi
+
+  deploy-admin:
+    name: 6b. Deploy Owner Admin Console (Cloudflare Pages)
+    needs: [migrate-db, deploy-api, detect-changes]
+    if: |
+      !cancelled() &&
+      needs.migrate-db.result == 'success' &&
+      (needs.deploy-api.result == 'success' || needs.deploy-api.result == 'skipped') &&
+      (needs.detect-changes.outputs.admin == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install --include=dev --no-audit --no-fund
+
+      - name: Build Owner Admin Console
+        env:
+          VITE_API_BASE_URL: ${{ secrets.PUBLIC_API_URL }}
+          VITE_BASE_PATH: "/"
+        run: npm run build:admin:standalone
+
+      - name: Deploy Owner Admin Console to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy apps/admin/dist --project-name=${{ secrets.CLOUDFLARE_ADMIN_PROJECT }} --branch=main
+
+      - name: Verify Owner Admin Console responds HTTP 200
+        env:
+          ADMIN_APP_URL: ${{ secrets.ADMIN_APP_URL }}
+        run: |
+          if [ -n "$ADMIN_APP_URL" ]; then
+            CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$ADMIN_APP_URL")
+            echo "Owner Admin Console status: $CODE"
+            [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ]
+          fi
+
+  verify-deployment:
+    name: 7. Post-Deploy Health Verification
+    needs: [migrate-db, deploy-api, sync-telegram-webhook, deploy-web, deploy-admin]
+    if: |
+      !cancelled() &&
+      needs.migrate-db.result == 'success' &&
+      (needs.deploy-api.result == 'success' || needs.deploy-api.result == 'skipped') &&
+      (needs.sync-telegram-webhook.result == 'success' || needs.sync-telegram-webhook.result == 'skipped') &&
+      (needs.deploy-web.result == 'success' || needs.deploy-web.result == 'skipped') &&
+      (needs.deploy-admin.result == 'success' || needs.deploy-admin.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Smoke-check live NEXMINE endpoints
+        env:
+          PUBLIC_API_URL: ${{ secrets.PUBLIC_API_URL }}
+          PUBLIC_APP_URL: ${{ secrets.PUBLIC_APP_URL }}
+          ADMIN_APP_URL: ${{ secrets.ADMIN_APP_URL }}
+        run: |
+          check_url() {
+            LABEL="$1"
+            URL="$2"
+            if [ -z "$URL" ]; then
+              echo "$LABEL: skipped (URL secret not set)"
+              return 0
+            fi
+            CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$URL")
+            echo "$LABEL ($URL): HTTP $CODE"
+            if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 400 ]; then
+              echo "::error::$LABEL check failed with HTTP $CODE"
+              exit 1
+            fi
+          }
+          check_url "API /health" "${PUBLIC_API_URL%/}/health"
+          check_url "API /shop" "${PUBLIC_API_URL%/}/shop"
+          check_url "API /api/admin/auth/status" "${PUBLIC_API_URL%/}/api/admin/auth/status"
+          check_url "Customer Mini App" "$PUBLIC_APP_URL"
+          check_url "Owner Admin Console" "$ADMIN_APP_URL"
+          echo "All configured NEXMINE endpoints passed post-deploy checks."

@@ -1,0 +1,18 @@
+# Supabase CLI configuration for automated migrations via GitHub Actions.
+# Update project_id only if running local CLI commands; CI links via SUPABASE_PROJECT_REF.
+project_id = "nexmine"
+
+[api]
+enabled = true
+port = 54321
+schemas = ["public", "storage", "graphql_public"]
+extra_search_path = ["public", "extensions"]
+max_rows = 1000
+
+[db]
+port = 54322
+major_version = 15
+
+[db.migrations]
+enabled = true
+schema_paths = []

@@ -81,6 +81,8 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     const health = await req("/health");
     assert.equal(health.status, 200);
     assert.equal(health.body.ok, true);
+    assert.equal(typeof health.body.commit, "string");
+    assert.equal(typeof health.body.webhookConfigured, "boolean");
 
     const shop = await req("/shop");
     assert.equal(shop.status, 200);
@@ -225,13 +227,21 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     const userOnAdmin = await req("/api/admin/overview", { token: userToken });
     assert.equal(userOnAdmin.status, 401);
 
-    // First-run owner setup
-    const setup = await req("/api/admin/auth/setup", {
-      method: "POST",
-      body: { email: "owner@nexmine.test", displayName: "NEXMINE Owner", password: "StrongPassword!1" },
-    });
-    assert.equal(setup.status, 201);
-    adminToken = setup.body.token;
+    // Concurrent first-run owner setup must allow strictly one winner (201) and reject the rival (409)
+    const [setupA, setupB] = await Promise.all([
+      req("/api/admin/auth/setup", {
+        method: "POST",
+        body: { email: "owner@nexmine.test", displayName: "NEXMINE Owner", password: "StrongPassword!1" },
+      }),
+      req("/api/admin/auth/setup", {
+        method: "POST",
+        body: { email: "owner@nexmine.test", displayName: "Rival Owner", password: "StrongPassword!9" },
+      }),
+    ]);
+    const setupCodes = [setupA.status, setupB.status].sort();
+    assert.deepEqual(setupCodes, [201, 409]);
+    const winner = setupA.status === 201 ? setupA : setupB;
+    adminToken = winner.body.token;
     assert.ok(adminToken);
 
     // Second setup attempt must be locked out

@@ -108,28 +108,42 @@ Owner Admin Console (Cloudflare Pages: apps/admin ────┘)
 
 ---
 
-## Deploying Each Service
+## Automated GitHub-Push Deployment
 
-### Render (Backend API + Bot)
-1. Push repository to GitHub (`main` branch).
-2. On Render: **New → Blueprint** and select this repository (`render.yaml`).
-3. Fill in all `sync: false` environment variables in the Render dashboard.
-4. Confirm health check passes at `https://<your-render-service>.onrender.com/health`.
-5. Register your Telegram Mini App URL in `@BotFather` (`/mybots → @GetNexMineBot → Bot Settings → Menu Button`).
+Pushing to `main` runs `.github/workflows/deploy.yml` automatically in safe order (with `concurrency: cancel-in-progress: false` so migrations never collide or get interrupted):
 
-### Cloudflare Pages (Customer App)
-1. **Workers & Pages → Create → Pages → Connect to Git**.
-2. Select your repo, branch `main`.
-3. Build command: `npm run build:web` | Output directory: `apps/web/dist`.
-4. Add `VITE_*` variables listed above and deploy.
+1. **CI validation** — typecheck, build (`web`, `admin`, `api`), and integration tests.
+2. **Change detection** — deploys only the services affected by the push (`workflow_dispatch` deploys all).
+3. **Supabase migrations** — `supabase db push --linked --yes` applies pending SQL files in `supabase/migrations/` (`0001_init.sql`, `0002_nexmine_upgrade.sql`, `0003_owner_bootstrap_lock.sql`, and any future migrations) in order and tracks applied versions automatically.
+4. **Render backend deploy** — triggers `RENDER_DEPLOY_HOOK_URL` *only after* migrations succeed (`autoDeploy: false` in `render.yaml`), then polls `/health` until the new commit SHA is live.
+5. **Telegram webhook sync & verification** — runs `scripts/register-telegram-webhook.mjs` to register and verify `https://<api>/telegram/webhook` with `TELEGRAM_WEBHOOK_SECRET`.
+6. **Cloudflare Pages deploys** — builds and publishes `apps/web/dist` and `apps/admin/dist` to their two separate Cloudflare Pages projects.
+7. **Post-deploy health check** — confirms HTTP 200 on `/health`, `/shop`, `/api/admin/auth/status`, the Customer Mini App, and the Owner Admin Console.
 
-### Cloudflare Pages (Private Owner Admin Console — `admin.nexmine.com`)
-1. Create a **second** Cloudflare Pages project connected to the same repo.
-2. Build command: `npm run build:admin:standalone` | Output directory: `apps/admin/dist`.
-3. Add `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`.
-4. Go to **Custom Domains → Set up a custom domain → `admin.nexmine.com`** and follow Cloudflare DNS CNAME verification.
-5. Update `CORS_ORIGINS` and `ADMIN_APP_URL` on Render to include `https://admin.nexmine.com`.
-6. Open `https://admin.nexmine.com` once — when no owner exists yet, the **First-Run Owner Setup** form creates the primary `owner` account with an `scrypt`-hashed password and locks further setup attempts.
+### One-Time GitHub Actions Secrets (`Settings -> Secrets and variables -> Actions`)
+
+| Secret | Used By | Notes |
+|---|---|---|
+| `SUPABASE_ACCESS_TOKEN` | Migrations | Supabase personal access token |
+| `SUPABASE_PROJECT_REF` | Migrations | Project reference ID from Supabase Settings → General |
+| `SUPABASE_DB_PASSWORD` | Migrations | Database password for the Supabase project |
+| `SUPABASE_URL` | Customer Web build | Same URL set on Render |
+| `VITE_SUPABASE_ANON_KEY` | Customer Web build | Public anon/publishable key |
+| `RENDER_DEPLOY_HOOK_URL` | Render trigger | Render service Settings → Deploy Hook |
+| `PUBLIC_API_URL` | Render wait + Webhook + Web/Admin builds | e.g. `https://nexmine-api.onrender.com` |
+| `PUBLIC_APP_URL` | Web build + health check | Customer Mini App URL |
+| `ADMIN_APP_URL` | Health check | e.g. `https://admin.nexmine.com` |
+| `BOT_TOKEN` | Webhook sync | From `@BotFather` for `@GetNexMineBot` |
+| `BOT_USERNAME` | Web build | Optional (defaults to `GetNexMineBot`) |
+| `TELEGRAM_WEBHOOK_SECRET` | Webhook sync | Paste the **exact same value** set on Render |
+| `TON_WALLET_ADDRESS` | Web build | Platform public TON wallet |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare Pages deploy | Token with `Cloudflare Pages: Edit` |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare Pages deploy | Account ID from Cloudflare dashboard |
+| `CLOUDFLARE_WEB_PROJECT` | Cloudflare Pages deploy | Project name for `apps/web` |
+| `CLOUDFLARE_ADMIN_PROJECT` | Cloudflare Pages deploy | Project name for `apps/admin` |
+
+### First-Run Owner Setup
+Once deployed, open your Owner Admin Console URL (`https://admin.nexmine.com`). When no owner exists in `admin_users`, the console presents the one-time **Create Owner Account** form (password hashed with `scrypt`). Migration `0003_owner_bootstrap_lock.sql` enforces a database-level single-owner unique index so initialization can only succeed once and cannot be raced.
 
 ---
 

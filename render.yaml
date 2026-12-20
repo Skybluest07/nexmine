@@ -1,6 +1,10 @@
 # Render blueprint for the NEXMINE API + Telegram bot (@GetNexMineBot).
 # Apply with: render.com -> New -> Blueprint -> connect this repository.
-# Secrets are configured in the Render dashboard (Environment tab), never committed.
+#
+# Deployment ordering:
+#   autoDeploy is set to false so GitHub Actions ALWAYS finishes Supabase
+#   migrations first, then triggers this service via RENDER_DEPLOY_HOOK_URL,
+#   verifies /health on the new commit, and verifies the Telegram webhook.
 services:
   - type: web
     name: nexmine-api
@@ -12,7 +16,7 @@ services:
     buildCommand: npm install --include=dev && npm run build:api
     startCommand: node apps/api/dist/index.js
     healthCheckPath: /health
-    autoDeploy: true
+    autoDeploy: false
     envVars:
       - key: NODE_ENV
         value: production
@@ -33,7 +37,7 @@ services:
       - key: BOT_WELCOME_IMAGE_URL
         sync: false           # optional HTTPS URL to welcome image
       - key: TELEGRAM_WEBHOOK_SECRET
-        generateValue: true
+        sync: false           # IMPORTANT: paste the EXACT same value in GitHub Secrets so webhook sync matches
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY

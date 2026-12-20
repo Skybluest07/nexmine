@@ -9,9 +9,68 @@ import { getPlatformConfig } from "../services/configService.js";
 import { recordLedger } from "../services/ledger.js";
 
 let botInstance: Bot | null = null;
+let webhookMounted = false;
 
 export function getBot(): Bot | null {
   return botInstance;
+}
+
+function getNormalizedWebhookSecret(): string | undefined {
+  const rawSecret = config.bot.webhookSecret || "";
+  return rawSecret.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 256) || undefined;
+}
+
+function createBotIfNeeded(): Bot | null {
+  if (!config.bot.token) return null;
+  if (!botInstance) {
+    botInstance = new Bot(config.bot.token);
+  }
+  return botInstance;
+}
+
+export function attachTelegramWebhook(app: Express): void {
+  if (!config.isProd || !config.bot.token || webhookMounted) return;
+  const bot = createBotIfNeeded();
+  if (!bot) return;
+  const path = "/telegram/webhook";
+  const webhookSecret = getNormalizedWebhookSecret();
+  app.use(path, webhookCallback(bot, "express", { secretToken: webhookSecret }));
+  webhookMounted = true;
+}
+
+export async function syncTelegramWebhook(): Promise<{
+  ok: boolean;
+  url: string | null;
+  pendingUpdates: number;
+  secretEnforced: boolean;
+  lastError?: string | null;
+  reason?: string;
+}> {
+  const bot = createBotIfNeeded();
+  if (!bot) return { ok: false, url: null, pendingUpdates: 0, secretEnforced: false, reason: "BOT_TOKEN not configured" };
+  const baseUrl = (config.bot.publicUrl || "").trim().replace(/\/$/, "");
+  if (!/^https:\/\//i.test(baseUrl)) {
+    return { ok: false, url: null, pendingUpdates: 0, secretEnforced: false, reason: "PUBLIC_API_URL must use https://" };
+  }
+  const webhookUrl = `${baseUrl}/telegram/webhook`;
+  const webhookSecret = getNormalizedWebhookSecret();
+
+  await bot.api.setWebhook(webhookUrl, {
+    secret_token: webhookSecret,
+    allowed_updates: ["message", "callback_query"],
+    drop_pending_updates: false,
+  });
+
+  const info = await bot.api.getWebhookInfo();
+  const ok = info.url === webhookUrl;
+  return {
+    ok,
+    url: info.url ?? null,
+    pendingUpdates: info.pending_update_count ?? 0,
+    secretEnforced: Boolean(webhookSecret),
+    lastError: info.last_error_message ?? null,
+    reason: ok ? undefined : `Webhook verification mismatch (got ${info.url || "empty"})`,
+  };
 }
 
 function getMiniAppUrl(botUsername: string, startParam?: string | null) {
@@ -171,8 +230,8 @@ export async function startBot(app: Express) {
     return;
   }
 
-  const bot = new Bot(config.bot.token);
-  botInstance = bot;
+  const bot = createBotIfNeeded();
+  if (!bot) return;
 
   bot.catch((err) => {
     console.error("[bot] handler error:", err.message);
@@ -280,23 +339,20 @@ export async function startBot(app: Express) {
   const notifTimer = setInterval(runNotifications, 5 * 60 * 1000);
   if (typeof notifTimer.unref === "function") notifTimer.unref();
 
-  if (config.isProd && config.bot.publicUrl) {
-    const path = "/telegram/webhook";
-    const rawSecret = config.bot.webhookSecret || "";
-    const webhookSecret = rawSecret.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 256) || undefined;
-
-    app.use(path, webhookCallback(bot, "express", { secretToken: webhookSecret }));
-
-    const webhookUrl = `${config.bot.publicUrl.replace(/\/$/, "")}${path}`;
+  if (config.isProd && /^https:\/\//i.test(config.bot.publicUrl)) {
+    attachTelegramWebhook(app);
     try {
-      await bot.api.setWebhook(webhookUrl, {
-        secret_token: webhookSecret,
-        allowed_updates: ["message", "callback_query"],
-      });
-      console.log(`[bot] webhook set to ${webhookUrl}`);
+      const result = await syncTelegramWebhook();
+      if (result.ok) {
+        console.log(`[bot] webhook verified at ${result.url} (secret=${result.secretEnforced}, pending=${result.pendingUpdates})`);
+      } else {
+        console.error(`[bot] webhook verification issue: ${result.reason}`);
+      }
     } catch (err) {
-      console.error("[bot] failed to set webhook:", err);
+      console.error("[bot] failed to register/verify webhook:", err);
     }
+  } else if (config.isProd) {
+    console.warn("[bot] PUBLIC_API_URL is not https:// — skipping webhook registration");
   } else {
     bot.start({
       onStart: (info) => console.log(`[bot] long-polling as @${info.username}`),

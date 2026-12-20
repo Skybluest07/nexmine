@@ -9,7 +9,7 @@ import { rateLimit } from "../middleware/rateLimit.js";
 import { getPlatformConfig, setPlatformConfigValues } from "../services/configService.js";
 import { recordActivity, recordAdminAudit, recordLedger } from "../services/ledger.js";
 import { verifyTonIncomingPayment } from "../services/tonVerify.js";
-import { broadcastTelegramMessage, getBot } from "../bot/index.js";
+import { broadcastTelegramMessage, getBot, syncTelegramWebhook } from "../bot/index.js";
 
 export const adminRouter = Router();
 
@@ -64,7 +64,12 @@ adminRouter.post("/auth/setup", loginLimiter, async (req, res, next) => {
       })
       .select("id, email, display_name, role, permissions")
       .single();
-    if (error) throw error;
+    if (error) {
+      if (error.code === "23505") {
+        return res.status(409).json({ error: "Owner account has already been initialized." });
+      }
+      throw error;
+    }
 
     const token = signAdminJwt({
       id: admin.id,
@@ -1180,6 +1185,25 @@ adminRouter.patch("/settings", requireAdmin, requirePermission("settings"), asyn
     });
 
     res.json({ ok: true, settings: updated });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ── 12. Telegram Webhook Verification & Re-sync (Owner only) ─────────────────
+adminRouter.post("/telegram/sync-webhook", requireAdmin, requireOwner, async (req: any, res, next) => {
+  try {
+    const result = await syncTelegramWebhook();
+    await recordAdminAudit({
+      adminId: req.admin.sub === "env-owner" ? null : req.admin.sub,
+      adminEmail: req.admin.email,
+      action: "telegram_webhook_synced",
+      targetType: "telegram_bot",
+      afterState: { ok: result.ok, url: result.url, secretEnforced: result.secretEnforced },
+      note: result.reason ?? undefined,
+      ipAddress: getClientIp(req),
+    });
+    res.status(result.ok ? 200 : 400).json(result);
   } catch (err) {
     next(err);
   }

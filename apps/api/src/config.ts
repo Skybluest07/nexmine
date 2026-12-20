@@ -29,6 +29,7 @@ export const config = {
   port: Number(process.env.PORT ?? 3000),
   nodeEnv: process.env.NODE_ENV ?? "development",
   isProd: process.env.NODE_ENV === "production",
+  commit: optional("RENDER_GIT_COMMIT") || optional("GITHUB_SHA") || "local",
   allowDevAuth:
     process.env.ALLOW_DEV_AUTH === "true" ||
     (!botToken && process.env.ALLOW_DEV_AUTH !== "false"),
