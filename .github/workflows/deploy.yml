@@ -281,11 +281,33 @@ jobs:
         env:
           PUBLIC_APP_URL: ${{ secrets.PUBLIC_APP_URL }}
         run: |
-          if [ -n "$PUBLIC_APP_URL" ]; then
-            CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$PUBLIC_APP_URL")
-            echo "Customer Mini App status: $CODE"
-            [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ]
+          if [ -z "$PUBLIC_APP_URL" ]; then
+            echo "::error::PUBLIC_APP_URL secret is not set"
+            exit 1
           fi
+          TARGET="${PUBLIC_APP_URL%/}/"
+          for i in $(seq 1 12); do
+            BODY=$(mktemp)
+            HDR=$(mktemp)
+            CODE=$(curl -sS -D "$HDR" -o "$BODY" -w "%{http_code}" -L --max-time 15 "$TARGET" || echo "000")
+            CF_RAY=$(grep -i '^cf-ray:' "$HDR" | tr -d '\r' | head -n1 || true)
+            echo "Attempt $i/12: $TARGET -> HTTP $CODE ${CF_RAY:+($CF_RAY)}"
+            if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ] && grep -q '<div id="root">' "$BODY"; then
+              echo "Customer Mini App verified live (HTTP $CODE)."
+              rm -f "$BODY" "$HDR"
+              exit 0
+            fi
+            if [ "$i" -eq 12 ]; then
+              echo "::error::Customer Mini App failed verification after 12 attempts (last HTTP $CODE)"
+              head -c 500 "$BODY" || true
+              echo ""
+              rm -f "$BODY" "$HDR"
+              exit 1
+            fi
+            echo "  Waiting for Cloudflare Pages edge propagation (last body: $(head -c 160 "$BODY" | tr '\n' ' '))..."
+            rm -f "$BODY" "$HDR"
+            sleep 5
+          done
 
   deploy-admin:
     name: 6b. Deploy Owner Admin Console (Cloudflare Pages)
@@ -326,11 +348,33 @@ jobs:
         env:
           ADMIN_APP_URL: ${{ secrets.ADMIN_APP_URL }}
         run: |
-          if [ -n "$ADMIN_APP_URL" ]; then
-            CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$ADMIN_APP_URL")
-            echo "Owner Admin Console status: $CODE"
-            [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ]
+          if [ -z "$ADMIN_APP_URL" ]; then
+            echo "::error::ADMIN_APP_URL secret is not set"
+            exit 1
           fi
+          TARGET="${ADMIN_APP_URL%/}/"
+          for i in $(seq 1 12); do
+            BODY=$(mktemp)
+            HDR=$(mktemp)
+            CODE=$(curl -sS -D "$HDR" -o "$BODY" -w "%{http_code}" -L --max-time 15 "$TARGET" || echo "000")
+            CF_RAY=$(grep -i '^cf-ray:' "$HDR" | tr -d '\r' | head -n1 || true)
+            echo "Attempt $i/12: $TARGET -> HTTP $CODE ${CF_RAY:+($CF_RAY)}"
+            if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ] && grep -q '<div id="root">' "$BODY"; then
+              echo "Owner Admin Console verified live (HTTP $CODE)."
+              rm -f "$BODY" "$HDR"
+              exit 0
+            fi
+            if [ "$i" -eq 12 ]; then
+              echo "::error::Owner Admin Console failed verification after 12 attempts (last HTTP $CODE)"
+              head -c 500 "$BODY" || true
+              echo ""
+              rm -f "$BODY" "$HDR"
+              exit 1
+            fi
+            echo "  Waiting for Cloudflare Pages edge propagation (last body: $(head -c 160 "$BODY" | tr '\n' ' '))..."
+            rm -f "$BODY" "$HDR"
+            sleep 5
+          done
 
   verify-deployment:
     name: 7. Post-Deploy Health Verification
@@ -357,33 +401,115 @@ jobs:
               echo "::error::$LABEL check failed: required URL secret is not set"
               exit 1
             fi
-            CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "$URL")
-            echo "$LABEL ($URL): HTTP $CODE"
-            if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 400 ]; then
-              echo "::error::$LABEL check failed with HTTP $CODE"
+            for i in $(seq 1 6); do
+              BODY=$(mktemp)
+              HDR=$(mktemp)
+              CODE=$(curl -sS -D "$HDR" -o "$BODY" -w "%{http_code}" -L --max-time 15 "$URL" || echo "000")
+              CF_RAY=$(grep -i '^cf-ray:' "$HDR" | tr -d '\r' | head -n1 || true)
+              echo "$LABEL ($URL) [attempt $i/6]: HTTP $CODE ${CF_RAY:+($CF_RAY)}"
+              if [ "$CODE" -ge 200 ] && [ "$CODE" -lt 400 ]; then
+                rm -f "$BODY" "$HDR"
+                return 0
+              fi
+              if [ "$i" -eq 6 ]; then
+                echo "::error::$LABEL check failed with HTTP $CODE"
+                head -c 400 "$BODY" || true
+                echo ""
+                rm -f "$BODY" "$HDR"
+                exit 1
+              fi
+              rm -f "$BODY" "$HDR"
+              sleep 5
+            done
+          }
+
+          check_assets() {
+            LABEL="$1"
+            BASE_URL="${2%/}"
+            HTML=$(curl -sS -L --max-time 15 "$BASE_URL/")
+            echo "$HTML" | grep -q '<div id="root">' || {
+              echo "::error::$LABEL HTML missing root mount element"
+              exit 1
+            }
+            ASSETS=$(echo "$HTML" | grep -oE '(src|href)="(/[^"]+)"' | sed 's/.*="\([^"]*\)"/\1/' | sort -u)
+            if [ -z "$ASSETS" ]; then
+              echo "::error::$LABEL HTML contains no root-relative JS/CSS asset links"
               exit 1
             fi
+            for ASSET_PATH in $ASSETS; do
+              [ -z "$ASSET_PATH" ] && continue
+              CODE=$(curl -sS -o /dev/null -w "%{http_code}" -L --max-time 15 "${BASE_URL}${ASSET_PATH}")
+              echo "  $LABEL asset $ASSET_PATH -> HTTP $CODE"
+              if [ "$CODE" -lt 200 ] || [ "$CODE" -ge 400 ]; then
+                echo "::error::$LABEL asset failed: ${BASE_URL}${ASSET_PATH} returned HTTP $CODE"
+                exit 1
+              fi
+            done
           }
-          check_url "API /health" "${PUBLIC_API_URL%/}/health"
-          HEALTH_JSON=$(curl -sS --max-time 15 "${PUBLIC_API_URL%/}/health")
-          echo "API /health body: $HEALTH_JSON"
-          node -e '
-            const d = JSON.parse(process.argv[1]);
-            if (d.ok !== true) throw new Error("Health check ok !== true");
-            if (d.db !== "supabase") throw new Error("Expected db=supabase, got " + d.db);
-            if (d.dbPermissions !== "ok") throw new Error("Database permissions check failed: " + d.dbPermissions + (d.dbFailedTable ? " on table " + d.dbFailedTable : ""));
-            console.log("Verified production DB connection and table permissions.");
-          ' "$HEALTH_JSON"
+
+          # Poll /health until DB permissions diagnostics leave "initializing"
+          HEALTH_URL="${PUBLIC_API_URL%/}/health"
+          HEALTH_OK=0
+          for i in $(seq 1 12); do
+            HEALTH_JSON=$(curl -sS --max-time 15 "$HEALTH_URL" || true)
+            echo "API /health [attempt $i/12]: $HEALTH_JSON"
+            STATE=$(node -e '
+              try {
+                const d = JSON.parse(process.argv[1]);
+                if (d.ok !== true) { console.log("bad_ok"); }
+                else if (d.db !== "supabase") { console.log("bad_db:" + d.db); }
+                else { console.log(d.dbPermissions || "unknown"); }
+              } catch { console.log("invalid_json"); }
+            ' "$HEALTH_JSON")
+            if [ "$STATE" = "ok" ]; then
+              echo "Verified production DB connection and table permissions."
+              HEALTH_OK=1
+              break
+            fi
+            if [ "$STATE" = "initializing" ] || [ "$STATE" = "invalid_json" ]; then
+              sleep 5
+              continue
+            fi
+            echo "::error::Health check failed with state=$STATE body=$HEALTH_JSON"
+            exit 1
+          done
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "::error::Timed out waiting for API /health dbPermissions=ok"
+            exit 1
+          fi
+
           check_url "API /shop" "${PUBLIC_API_URL%/}/shop"
           check_url "API /api/admin/auth/status" "${PUBLIC_API_URL%/}/api/admin/auth/status"
           check_url "Customer Mini App" "$PUBLIC_APP_URL"
+          check_url "Customer SPA route /shop" "${PUBLIC_APP_URL%/}/shop"
+          check_assets "Customer Mini App" "$PUBLIC_APP_URL"
           check_url "Owner Admin Console" "$ADMIN_APP_URL"
+          check_url "Admin SPA route /users" "${ADMIN_APP_URL%/}/users"
+          check_assets "Owner Admin Console" "$ADMIN_APP_URL"
+
+          # Verify CORS headers allow both Cloudflare Pages origins
+          WEB_ORIGIN="${PUBLIC_APP_URL%/}"
+          ADMIN_ORIGIN="${ADMIN_APP_URL%/}"
+          curl -sS -I --max-time 15 -H "Origin: $WEB_ORIGIN" "${PUBLIC_API_URL%/}/shop" | grep -iq "access-control-allow-origin: $WEB_ORIGIN" || {
+            echo "::error::API CORS missing allow-origin for $WEB_ORIGIN"
+            exit 1
+          }
+          curl -sS -I --max-time 15 -H "Origin: $ADMIN_ORIGIN" "${PUBLIC_API_URL%/}/api/admin/auth/status" | grep -iq "access-control-allow-origin: $ADMIN_ORIGIN" || {
+            echo "::error::API CORS missing allow-origin for $ADMIN_ORIGIN"
+            exit 1
+          }
+          echo "Verified CORS headers for both Customer and Admin origins."
+
+          # Verify TON Connect manifest and icon URL
           MANIFEST_URL="${PUBLIC_APP_URL%/}/tonconnect-manifest.json"
           MANIFEST_JSON=$(curl -sS -L --max-time 15 "$MANIFEST_URL")
-          node -e '
+          ICON_URL=$(node -e '
             const m = JSON.parse(process.argv[1]);
             if (!m.url || !m.url.startsWith("https://")) throw new Error("Deployed manifest url invalid");
+            if (!m.iconUrl || !m.iconUrl.startsWith("https://")) throw new Error("Deployed manifest iconUrl invalid");
             if (JSON.stringify(m).includes("app.nexmine.com")) throw new Error("Deployed manifest still references app.nexmine.com");
-            console.log("Verified deployed tonconnect-manifest.json:", m.url);
-          ' "$MANIFEST_JSON"
-          echo "All configured NEXMINE endpoints passed post-deploy checks."
+            console.log(m.iconUrl);
+          ' "$MANIFEST_JSON")
+          check_url "TON Connect manifest icon" "$ICON_URL"
+          echo "Verified deployed tonconnect-manifest.json and iconUrl: $ICON_URL"
+          echo "All NEXMINE production endpoints, assets, SPA routes, CORS, and manifest checks passed."
