@@ -729,28 +729,70 @@ describe("NEXMINE API & Owner Console integration tests", () => {
       });
       assert.equal(badSecret.status, 403);
 
+      const shortPass = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
+        method: "POST",
+        body: {
+          email: "owner@nexmine.com",
+          displayName: "Platform Owner",
+          password: "short",
+          bootstrapSecret: TEST_BOOTSTRAP_SECRET,
+        },
+      });
+      assert.equal(shortPass.status, 400);
+
       const okSetup = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
         method: "POST",
         body: {
-          email: "o@nexmine.test",
-          displayName: "Owner",
+          email: "owner@nexmine.com",
+          displayName: "Platform Owner",
           password: "StrongPassword!1",
           bootstrapSecret: TEST_BOOTSTRAP_SECRET,
         },
       });
       assert.equal(okSetup.status, 201);
       assert.ok(okSetup.body.token);
+      assert.equal(okSetup.body.admin.email, "owner@nexmine.com");
+      assert.equal(okSetup.body.admin.displayName, "Platform Owner");
+      assert.equal(okSetup.body.admin.role, "owner");
 
+      // Token returned by setup immediately grants access to protected admin routes
+      const autoOverview = await reqAt(BOOTSTRAP_BASE, "/api/admin/overview", {
+        token: okSetup.body.token,
+      });
+      assert.equal(autoOverview.status, 200);
+
+      // Subsequent standard login works with default owner email and password
+      const relogin = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/login", {
+        method: "POST",
+        body: { email: "owner@nexmine.com", password: "StrongPassword!1" },
+      });
+      assert.equal(relogin.status, 200);
+      assert.ok(relogin.body.token);
+
+      // Single-owner lock rejects any subsequent setup attempt
       const locked = await reqAt(BOOTSTRAP_BASE, "/api/admin/auth/setup", {
         method: "POST",
         body: {
-          email: "o2@nexmine.test",
+          email: "owner2@nexmine.com",
           displayName: "Rival",
           password: "StrongPassword!2",
           bootstrapSecret: TEST_BOOTSTRAP_SECRET,
         },
       });
       assert.equal(locked.status, 409);
+
+      // Verify AuthGate.jsx uses simplified setup payload without exposing bootstrap secrets
+      const fs = await import("node:fs");
+      const gateSrc = fs.readFileSync(path.resolve(__dirname, "../../admin/src/components/AuthGate.jsx"), "utf8");
+      assert.ok(gateSrc.includes('const DEFAULT_OWNER_NAME = "Platform Owner";'));
+      assert.ok(gateSrc.includes('const DEFAULT_OWNER_EMAIL = "owner@nexmine.com";'));
+      assert.ok(gateSrc.includes("email: DEFAULT_OWNER_EMAIL"));
+      assert.ok(gateSrc.includes("displayName: DEFAULT_OWNER_NAME"));
+      assert.ok(gateSrc.includes("minLength={isSetup ? 8 : 1}"));
+      assert.ok(!gateSrc.includes('id="adm-name"'), "Setup form must not show a display name input");
+      assert.ok(!gateSrc.includes("process.env"), "AuthGate must never reference backend env vars");
+      assert.ok(!gateSrc.includes("VITE_ADMIN_BOOTSTRAP"), "AuthGate must never read bootstrap secret from client env");
+      assert.ok(gateSrc.indexOf("setAdminToken(token)") < gateSrc.indexOf("onAuthenticated(res.admin)"));
     } finally {
       if (!proc.killed) proc.kill("SIGTERM");
     }
