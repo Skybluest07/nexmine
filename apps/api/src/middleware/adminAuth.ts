@@ -2,18 +2,43 @@ import { verifyAdminJwt, timingSafeStringEqual } from "../lib/security.js";
 import { config } from "../config.js";
 import { ADMIN_PERMISSIONS } from "@novamine/shared";
 
-export function requireAdmin(req: any, res: any, next: any) {
+import { supabaseAdmin } from "../lib/supabase.js";
+
+export async function requireAdmin(req: any, res: any, next: any) {
   const authHeader = String(req.headers.authorization ?? "");
   const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
 
   if (bearerMatch) {
+    let payload: any;
     try {
-      const payload = verifyAdminJwt(bearerMatch[1]);
-      req.admin = payload;
-      return next();
+      payload = verifyAdminJwt(bearerMatch[1]);
     } catch {
       return res.status(401).json({ error: "Invalid or expired admin session" });
     }
+
+    if (payload.sub !== "env-owner") {
+      try {
+        const { data: adminRow, error } = await supabaseAdmin
+          .from("admin_users")
+          .select("id, active, role, permissions")
+          .eq("id", payload.sub)
+          .maybeSingle();
+        if (error) return next(error);
+        if (!adminRow || adminRow.active === false) {
+          return res.status(401).json({ error: "Admin account is deactivated or no longer exists" });
+        }
+        payload = {
+          ...payload,
+          role: adminRow.role,
+          permissions: Array.isArray(adminRow.permissions) ? adminRow.permissions : [],
+        };
+      } catch (err) {
+        return next(err);
+      }
+    }
+
+    req.admin = payload;
+    return next();
   }
 
   // Backward-compatible server-to-server ADMIN_SECRET header (timing-safe)

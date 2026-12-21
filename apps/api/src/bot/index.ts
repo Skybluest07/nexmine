@@ -15,6 +15,14 @@ export function getBot(): Bot | null {
   return botInstance;
 }
 
+function escapeHtml(text: unknown): string {
+  return String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 function getNormalizedWebhookSecret(): string | undefined {
   const rawSecret = config.bot.webhookSecret || "";
   return rawSecret.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 256) || undefined;
@@ -101,10 +109,10 @@ async function sendWelcome(ctx: any, startParam: string | null) {
   await ensureTelegramUserRegistered(ctx.from, startParam);
 
   const caption = [
-    `*${brand}* — ${tagline}`,
+    `<b>${escapeHtml(brand)}</b> — ${escapeHtml(tagline)}`,
     "",
     "Start a daily mining session, invite friends, collect streak rewards, and manage your TON withdrawals inside the Mini App.",
-    startParam ? `\nReferral linked: \`${startParam}\`` : "",
+    startParam ? `\nReferral linked: <code>${escapeHtml(startParam)}</code>` : "",
   ]
     .filter(Boolean)
     .join("\n");
@@ -124,7 +132,7 @@ async function sendWelcome(ctx: any, startParam: string | null) {
     try {
       await ctx.replyWithPhoto(config.bot.welcomeImageUrl, {
         caption,
-        parse_mode: "Markdown",
+        parse_mode: "HTML",
         reply_markup: replyMarkup,
       });
       return;
@@ -133,7 +141,7 @@ async function sendWelcome(ctx: any, startParam: string | null) {
     }
   }
 
-  await ctx.reply(caption, { parse_mode: "Markdown", reply_markup: replyMarkup });
+  await ctx.reply(caption, { parse_mode: "HTML", reply_markup: replyMarkup });
 }
 
 export async function startBot(app: Express) {
@@ -220,13 +228,14 @@ export async function startBot(app: Express) {
       const eightHoursAgo = new Date(now.getTime() - 8 * 60 * 60 * 1000).toISOString();
       const { data: miningSessions } = await supabaseAdmin
         .from("mining_sessions")
-        .select("user_id, claim_ready_at, users!inner(telegram_id, first_name, notified_mining_at)")
+        .select("user_id, claim_ready_at, users!inner(telegram_id, first_name, notified_mining_at, notifications_muted, bot_blocked, status)")
         .lt("claim_ready_at", eightHoursAgo)
         .is("claimed_at", null);
 
       for (const session of miningSessions ?? []) {
         const u = (session as any).users;
         if (!u?.telegram_id) continue;
+        if (u.bot_blocked || u.notifications_muted || (u.status && u.status !== "active")) continue;
         const lastNotified = u.notified_mining_at ? new Date(u.notified_mining_at) : null;
         if (lastNotified && now.getTime() - lastNotified.getTime() < 8 * 60 * 60 * 1000) continue;
 
@@ -323,6 +332,20 @@ export async function broadcastTelegramMessage(params: {
   }
 
   const text = `${params.title}\n\n${params.body}`;
+  const sendWithRetry = async (telegramId: number) => {
+    try {
+      await botInstance!.api.sendMessage(telegramId, text);
+    } catch (err: any) {
+      if (err?.error_code === 429) {
+        const retrySec = Math.min(30, Math.max(1, Number(err?.parameters?.retry_after ?? 1)));
+        await new Promise((r) => setTimeout(r, retrySec * 1000));
+        await botInstance!.api.sendMessage(telegramId, text);
+        return;
+      }
+      throw err;
+    }
+  };
+
   for (const u of params.users) {
     if (!u.telegram_id) continue;
     if (u.bot_blocked) {
@@ -336,7 +359,7 @@ export async function broadcastTelegramMessage(params: {
       continue;
     }
     try {
-      await botInstance.api.sendMessage(u.telegram_id, text);
+      await sendWithRetry(u.telegram_id);
       sentCount++;
       await supabaseAdmin.from("announcement_deliveries").insert({
         announcement_id: params.announcementId,
@@ -358,6 +381,8 @@ export async function broadcastTelegramMessage(params: {
         error_message: String(err?.message ?? "Delivery failed").slice(0, 200),
       });
     }
+    // Pace outbound Telegram sends to ~25 msg/sec (under Telegram's 30 msg/sec global limit)
+    await new Promise((r) => setTimeout(r, 40));
   }
 
   return { sentCount, failedCount, blockedCount, botActive: true };

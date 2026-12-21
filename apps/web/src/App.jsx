@@ -94,6 +94,7 @@ function describeActivity(item) {
   const p = item?.payload || {};
   const label = p.label || p.username || "Miner";
   switch (item?.type) {
+    case "mine":
     case "mine_claim":
       return `⛏️ ${label} claimed a mining session`;
     case "buy":
@@ -134,7 +135,7 @@ export default function App() {
   const [histSub, setHistSub] = useState("ledger"); // ledger | mining | withdrawals | purchases
 
   const [me, setMe] = useState(null);
-  const [shopData, setShopData] = useState({ tiers: [], tonWalletAddress: null });
+  const [shopData, setShopData] = useState({ tiers: [], walletAddress: null });
   const [leaderboard, setLeaderboard] = useState([]);
   const [activity, setActivity] = useState([]);
   const [referrals, setReferrals] = useState(null);
@@ -186,7 +187,7 @@ export default function App() {
   const loadCore = useCallback(async () => {
     const [meRes, shopRes, lbRes, actRes] = await Promise.all([
       api.me(),
-      api.listShopTiers().catch(() => ({ tiers: [], tonWalletAddress: null })),
+      api.listShopTiers().catch(() => ({ tiers: [], walletAddress: null })),
       api.leaderboard().catch(() => ({ top: [] })),
       api.activity().catch(() => ({ items: [] })),
     ]);
@@ -243,7 +244,10 @@ export default function App() {
     async function boot() {
       try {
         const initData = getInitData();
-        const startParam = window.Telegram?.WebApp?.initDataUnsafe?.start_param ?? null;
+        const startParam =
+          window.Telegram?.WebApp?.initDataUnsafe?.start_param ||
+          new URLSearchParams(window.location.search).get("startapp") ||
+          null;
         if (!initData) {
           throw new Error("Open NEXMINE from @GetNexMineBot inside Telegram.");
         }
@@ -270,7 +274,11 @@ export default function App() {
 
         // Auto-open daily streak popup (1.2s delay), then chain gift popup for new users
         const giftUnclaimed = !meRes?.user?.gift_claimed;
-        if (streakRes?.canClaimToday) {
+        const canClaimStreak = Boolean(
+          streakRes?.canClaimToday ??
+            (Array.isArray(streakRes?.days) && streakRes.days.some((d) => d.isToday && !d.claimed))
+        );
+        if (canClaimStreak) {
           autoPopupTimers.push(
             setTimeout(() => {
               if (alive) setShowStreak(true);
@@ -400,7 +408,9 @@ export default function App() {
     setBusyAction("mine");
     try {
       const res = await api.claimMining();
-      toast(`Claimed +${Number(res.hashes_earned ?? 0).toFixed(6)} H & +${res.nova_earned ?? 0} NXP!`, "gold");
+      const earnedH = Number(res.hashesEarned ?? res.hashes_earned ?? 0);
+      const earnedN = Number(res.novaEarned ?? res.nova_earned ?? 0);
+      toast(`Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP!`, "gold");
       await loadCore();
     } catch (err) {
       toast(err.message, "err");
@@ -411,7 +421,8 @@ export default function App() {
 
   async function handleSwap(amountHashes) {
     const res = await api.swap(amountHashes);
-    toast(`Swapped for +${Number(res.ton_out ?? 0).toFixed(6)} TON!`, "ok");
+    const tonOut = Number(res.tonReceived ?? res.ton_out ?? 0);
+    toast(`Swapped for +${tonOut.toFixed(6)} TON!`, "ok");
     await loadCore();
   }
 
@@ -488,7 +499,7 @@ export default function App() {
 
   async function handleTaskClick(t) {
     if (t.url) safeOpenUrl(t.url);
-    if (t.completed) return;
+    if (t.done ?? t.completed) return;
     setBusyAction(`task:${t.id}`);
     try {
       const res = await api.claimTask(t.id);
@@ -515,7 +526,7 @@ export default function App() {
   }
 
   async function handleBuyTier(tierItem) {
-    const dest = shopData?.tonWalletAddress;
+    const dest = shopData?.walletAddress || shopData?.tonWalletAddress;
     if (!dest || !isValidTonAddress(dest)) {
       toast("Platform TON wallet is not configured yet.", "err");
       return;
@@ -548,7 +559,7 @@ export default function App() {
       toast(
         res.status === "confirmed"
           ? `Upgrade activated! +${fmtNum(tierItem.novaPower)} Power`
-          : "Payment submitted and awaiting on-chain verification.",
+          : "Payment submitted for verification. You can also paste your explorer tx hash below to speed up review.",
         res.status === "confirmed" ? "gold" : "ok"
       );
       await loadCore();
@@ -1330,14 +1341,19 @@ export default function App() {
                               +{fmtNum(t.reward)} NXP
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            className={`nm-btn nm-btn-sm ${t.completed ? "" : "nm-btn-green"}`}
-                            disabled={t.completed || busyAction === `task:${t.id}`}
-                            onClick={() => handleTaskClick(t)}
-                          >
-                            {t.completed ? "Done ✓" : busyAction === `task:${t.id}` ? "..." : t.action || "Claim"}
-                          </button>
+                          {(() => {
+                            const isDone = Boolean(t.done ?? t.completed);
+                            return (
+                              <button
+                                type="button"
+                                className={`nm-btn nm-btn-sm ${isDone ? "" : "nm-btn-green"}`}
+                                disabled={isDone || busyAction === `task:${t.id}`}
+                                onClick={() => handleTaskClick(t)}
+                              >
+                                {isDone ? "Done ✓" : busyAction === `task:${t.id}` ? "..." : t.action || "Claim"}
+                              </button>
+                            );
+                          })()}
                         </div>
                       </div>
                     ))

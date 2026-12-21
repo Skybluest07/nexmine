@@ -25,7 +25,7 @@ export function rateLimit(opts: {
     const now = Date.now();
     const rawKey = opts.keyFn
       ? opts.keyFn(req)
-      : req.auth?.sub || req.admin?.sub || req.ip || req.headers["x-forwarded-for"] || "anon";
+      : req.auth?.sub || req.admin?.sub || req.ip || req.socket?.remoteAddress || "anon";
     const key = `${opts.name}:${rawKey}`;
 
     let bucket = buckets.get(key);

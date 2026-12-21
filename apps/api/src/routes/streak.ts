@@ -40,7 +40,15 @@ streakRouter.get("/", requireAuth, async (req: any, res: any, next: any) => {
       isPast: s.day < today,
     }));
 
-    res.json({ days, month: monthKey, today, claimedCount: claimedSet.size });
+    res.json({
+      days,
+      month: monthKey,
+      today,
+      claimedCount: claimedSet.size,
+      claimedDays: [...claimedSet],
+      canClaimToday: !claimedSet.has(today),
+      nextClaimableDay: today,
+    });
   } catch (err) {
     next(err);
   }

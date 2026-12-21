@@ -953,4 +953,118 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.equal(wrongJwt.code, 1);
     assert.match(wrongJwt.stderr, /role "anon"/i);
   });
+
+  it("regression: GET /me/streak returns canClaimToday/claimedDays/days and flips after claim, and signup sets hashes-unit daily_rate", async () => {
+    const { MINING } = await import("@novamine/shared");
+    const authRes = await req("/auth/telegram", {
+      method: "POST",
+      body: { initData: makeDevInitData({ id: 9001099, username: "charlie_audit" }) },
+    });
+    assert.equal(authRes.status, 200);
+    const charlieToken = authRes.body.accessToken;
+
+    const meRes = await req("/me", { token: charlieToken });
+    assert.equal(meRes.status, 200);
+    const expectedRate = MINING.baseHashesPerSession(1000, 1);
+    assert.ok(
+      Math.abs(Number(meRes.body.user.daily_rate) - expectedRate) < 1e-8,
+      `expected daily_rate ${expectedRate}, got ${meRes.body.user.daily_rate}`
+    );
+
+    const beforeStreak = await req("/me/streak", { token: charlieToken });
+    assert.equal(beforeStreak.status, 200);
+    assert.equal(beforeStreak.body.canClaimToday, true);
+    assert.equal(beforeStreak.body.nextClaimableDay, beforeStreak.body.today);
+    assert.ok(Array.isArray(beforeStreak.body.days) && beforeStreak.body.days.length === 30);
+    assert.ok(Array.isArray(beforeStreak.body.claimedDays));
+
+    const claimRes = await req(`/me/streak/${beforeStreak.body.today}/claim`, {
+      method: "POST",
+      token: charlieToken,
+    });
+    assert.equal(claimRes.status, 200);
+    assert.ok("ton" in claimRes.body && "nova" in claimRes.body);
+
+    const afterStreak = await req("/me/streak", { token: charlieToken });
+    assert.equal(afterStreak.status, 200);
+    assert.equal(afterStreak.body.canClaimToday, false);
+    assert.ok(afterStreak.body.claimedDays.includes(beforeStreak.body.today));
+  });
+
+  it("regression: customer Mini App matches API response keys and backend uses hashesPerSession for daily_rate", async () => {
+    const fs = await import("node:fs");
+    const appSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/App.jsx"), "utf8");
+    const popupsSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/components/Popups.jsx"), "utf8");
+    const miningSrc = fs.readFileSync(path.resolve(__dirname, "../src/routes/mining.ts"), "utf8");
+    const shopSrc = fs.readFileSync(path.resolve(__dirname, "../src/routes/shop.ts"), "utf8");
+    const rateLimitSrc = fs.readFileSync(path.resolve(__dirname, "../src/middleware/rateLimit.ts"), "utf8");
+
+    // Shop wallet key
+    assert.ok(appSrc.includes("shopData?.walletAddress"), "App.jsx must read shopData?.walletAddress");
+    // Mining claim & swap keys
+    assert.ok(appSrc.includes("res.hashesEarned"), "App.jsx must read res.hashesEarned");
+    assert.ok(appSrc.includes("res.novaEarned"), "App.jsx must read res.novaEarned");
+    assert.ok(appSrc.includes("res.tonReceived"), "App.jsx must read res.tonReceived");
+    // Tasks completion key & activity type
+    assert.ok(appSrc.includes("t.done ?? t.completed"), "App.jsx must read t.done");
+    assert.ok(appSrc.includes('case "mine":'), "App.jsx describeActivity must handle 'mine'");
+    // URL startapp fallback
+    assert.ok(appSrc.includes('get("startapp")'), "App.jsx must fallback to ?startapp= URL param");
+    // StreakPopup reads days and ton/nova
+    assert.ok(popupsSrc.includes("streak?.days"), "Popups.jsx must read streak?.days");
+    assert.ok(popupsSrc.includes("claimedResult.ton"), "Popups.jsx must read claimedResult.ton");
+    assert.ok(popupsSrc.includes("claimedResult.nova"), "Popups.jsx must read claimedResult.nova");
+    // Backend daily_rate consistency
+    assert.ok(!miningSrc.includes("const dailyRate = MINING.dailyTon("), "mining.ts must store hashesPerSession in daily_rate");
+    assert.ok(!shopSrc.includes("const dailyRate = MINING.dailyTon("), "shop.ts must store hashesPerSession in daily_rate");
+    // Rate limiter must not fall back to raw x-forwarded-for
+    assert.ok(!rateLimitSrc.includes('req.headers["x-forwarded-for"]'), "rateLimit.ts must not trust raw x-forwarded-for");
+  });
+
+  it("regression: deactivating a DB-backed admin immediately revokes an existing valid JWT and permission changes apply live", async () => {
+    const createRes = await req("/api/admin/admins", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        email: "revoke@nexmine.test",
+        displayName: "Revoke Test Mod",
+        password: "RevokePassword!1",
+        role: "moderator",
+        permissions: ["overview"],
+      },
+    });
+    assert.equal(createRes.status, 201);
+    const modId = createRes.body.admin.id;
+
+    const loginRes = await req("/api/admin/auth/login", {
+      method: "POST",
+      body: { email: "revoke@nexmine.test", password: "RevokePassword!1" },
+    });
+    assert.equal(loginRes.status, 200);
+    const modJwt = loginRes.body.token;
+
+    // Works before revocation
+    const okOverview = await req("/api/admin/overview", { token: modJwt });
+    assert.equal(okOverview.status, 200);
+
+    // Strip overview permission live — must take effect immediately on same JWT
+    const permPatch = await req(`/api/admin/admins/${modId}`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { permissions: ["analytics"] },
+    });
+    assert.equal(permPatch.status, 200);
+    const forbiddenOverview = await req("/api/admin/overview", { token: modJwt });
+    assert.equal(forbiddenOverview.status, 403);
+
+    // Deactivate account — same JWT must immediately fail with 401
+    const deactivate = await req(`/api/admin/admins/${modId}`, {
+      method: "PATCH",
+      token: adminToken,
+      body: { active: false },
+    });
+    assert.equal(deactivate.status, 200);
+    const revokedRes = await req("/api/admin/overview", { token: modJwt });
+    assert.equal(revokedRes.status, 401);
+  });
 });

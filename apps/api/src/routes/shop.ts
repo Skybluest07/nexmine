@@ -162,10 +162,10 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
       const nextNovaEst = Number(user?.nova ?? 0) + Number(tier.novaPower);
       const nextBasePower = Math.max(Number(user?.base_mining_power ?? 1000), miningPowerFromNova(nextNovaEst));
       const nextPurchasedEst = Number(user?.purchased_mining_power ?? 0) + Number(tier.novaPower);
-      const dailyRate = MINING.dailyTon(
+      const dailyRate = MINING.hashesPerSession(
         { basePower: nextBasePower, purchasedPower: nextPurchasedEst, bonusPower: Number(user?.bonus_mining_power ?? 0) },
-        swapRate,
-        mult
+        mult,
+        swapRate
       );
 
       const { data: confirmed, error: confErr } = await supabaseAdmin.rpc("atomic_confirm_shop_purchase", {

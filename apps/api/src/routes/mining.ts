@@ -116,10 +116,10 @@ miningRouter.post("/claim", requireAuth, async (req, res, next) => {
       swapRate
     );
     const nextBasePower = Math.max(basePower, miningPowerFromNova(Number(user.nova ?? 0) + novaPerClaim));
-    const dailyRate = MINING.dailyTon(
+    const dailyRate = MINING.hashesPerSession(
       { basePower: nextBasePower, purchasedPower, bonusPower },
-      swapRate,
-      multiplier
+      multiplier,
+      swapRate
     );
 
     const { data: rpcRes, error: rpcErr } = await supabaseAdmin.rpc("atomic_claim_mining_session", {

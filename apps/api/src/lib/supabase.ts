@@ -180,6 +180,9 @@ function createMockSupabase() {
             first_name: target.first_name,
             username: target.username,
             notified_mining_at: target.notified_mining_at ?? null,
+            notifications_muted: Boolean(target.notifications_muted),
+            bot_blocked: Boolean(target.bot_blocked),
+            status: target.status ?? "active",
           }
         : null;
     }

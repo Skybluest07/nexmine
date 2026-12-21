@@ -1,3 +1,4 @@
+import { MINING } from "@novamine/shared";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { getPlatformConfig } from "./configService.js";
 import { recordActivity, recordLedger } from "./ledger.js";
@@ -102,6 +103,7 @@ export async function registerOrSyncTelegramUser(
       purchased_mining_power: 0,
       bonus_mining_power: 0,
       mining_power: 1000,
+      daily_rate: MINING.baseHashesPerSession(1000, Number(cfg.mining_base_rate_multiplier ?? 1)),
       gift_claimed: false,
       status: "active",
     })

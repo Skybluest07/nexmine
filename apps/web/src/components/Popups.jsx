@@ -124,10 +124,16 @@ export function StreakPopup({ streak, onClaim, onClose }) {
   const [error, setError] = useState("");
   const [claimedResult, setClaimedResult] = useState(null);
 
-  const schedule = streak?.schedule ?? [];
-  const claimedSet = new Set(streak?.claimedDays ?? []);
+  const schedule = streak?.days ?? streak?.schedule ?? [];
+  const claimedSet = new Set([
+    ...(streak?.claimedDays ?? []),
+    ...schedule.filter((item) => item?.claimed).map((item) => Number(item.day)),
+  ]);
   const todayDay = Number(streak?.nextClaimableDay ?? streak?.today ?? 1);
-  const canClaim = Boolean(streak?.canClaimToday && !claimedResult);
+  const canClaimFromData =
+    streak?.canClaimToday ??
+    schedule.some((item) => Number(item.day) === todayDay && !claimedSet.has(Number(item.day)));
+  const canClaim = Boolean(canClaimFromData && !claimedResult);
 
   async function handleClaim() {
     setBusy(true);
@@ -176,16 +182,18 @@ export function StreakPopup({ streak, onClaim, onClose }) {
           })}
         </div>
 
-        {claimedResult && (
-          <div className="nm-banner" style={{ marginBottom: 10, textAlign: "center" }}>
-            Claimed Day {todayDay}:{" "}
-            <strong className="nm-green">
-              {claimedResult.ton_awarded > 0
-                ? `+${claimedResult.ton_awarded} TON`
-                : `+${claimedResult.nova_awarded} NXP`}
-            </strong>
-          </div>
-        )}
+        {claimedResult && (() => {
+          const tonWon = Number(claimedResult.ton ?? claimedResult.ton_awarded ?? 0);
+          const novaWon = Number(claimedResult.nova ?? claimedResult.nova_awarded ?? 0);
+          return (
+            <div className="nm-banner" style={{ marginBottom: 10, textAlign: "center" }}>
+              Claimed Day {todayDay}:{" "}
+              <strong className="nm-green">
+                {tonWon > 0 ? `+${tonWon} TON` : `+${novaWon} NXP`}
+              </strong>
+            </div>
+          );
+        })()}
         {error && <div className="nm-banner warn" style={{ marginBottom: 10 }}>{error}</div>}
 
         {canClaim ? (

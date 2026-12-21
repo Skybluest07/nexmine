@@ -34,32 +34,48 @@ export async function updateReferralStatus(): Promise<{
     const cfg = await getPlatformConfig();
     const requiredActiveDays = Math.max(1, Number(cfg.referral_active_days_required ?? 10));
 
-    // 1. Fetch all referrals via server-side privileged client
-    const { data: referrals, error: refErr } = await supabaseAdmin
-      .from("referrals")
-      .select("id, referred_id, status, active_days_this_month, month_key, flagged_abuse");
+    // 1. Paginate all referrals in chunks of 500 to avoid PostgREST's 1,000-row default cap
+    const referrals: any[] = [];
+    const PAGE_SIZE = 500;
+    for (let offset = 0; ; offset += PAGE_SIZE) {
+      const { data: page, error: refErr } = await supabaseAdmin
+        .from("referrals")
+        .select("id, referred_id, status, active_days_this_month, month_key, flagged_abuse")
+        .order("id", { ascending: true })
+        .range(offset, offset + PAGE_SIZE - 1);
+      if (refErr) throw refErr;
+      if (!page || page.length === 0) break;
+      referrals.push(...page);
+      if (page.length < PAGE_SIZE) break;
+    }
 
-    if (refErr) throw refErr;
-    if (!referrals || referrals.length === 0) {
+    if (referrals.length === 0) {
       console.log("[cron] No referrals found, skipping.");
       return { ok: true, month: monthKey, total: 0, updated: 0 };
     }
 
-    // 2. Fetch streak_claims for all referred users this month in one query
+    // 2. Fetch streak_claims for all referred users this month in safe batches of 200
     const referredIds = [...new Set(referrals.map((r: any) => r.referred_id).filter(Boolean))];
     const claimCount: Record<string, number> = {};
+    const ID_BATCH_SIZE = 200;
 
-    if (referredIds.length > 0) {
-      const { data: claims, error: claimErr } = await supabaseAdmin
-        .from("streak_claims")
-        .select("user_id, day")
-        .in("user_id", referredIds)
-        .eq("month", monthKey);
+    for (let i = 0; i < referredIds.length; i += ID_BATCH_SIZE) {
+      const batch = referredIds.slice(i, i + ID_BATCH_SIZE);
+      for (let offset = 0; ; offset += PAGE_SIZE) {
+        const { data: claims, error: claimErr } = await supabaseAdmin
+          .from("streak_claims")
+          .select("user_id, day")
+          .in("user_id", batch)
+          .eq("month", monthKey)
+          .range(offset, offset + PAGE_SIZE - 1);
 
-      if (claimErr) throw claimErr;
+        if (claimErr) throw claimErr;
+        if (!claims || claims.length === 0) break;
 
-      for (const c of claims ?? []) {
-        claimCount[c.user_id] = (claimCount[c.user_id] ?? 0) + 1;
+        for (const c of claims) {
+          claimCount[c.user_id] = (claimCount[c.user_id] ?? 0) + 1;
+        }
+        if (claims.length < PAGE_SIZE) break;
       }
     }
 
