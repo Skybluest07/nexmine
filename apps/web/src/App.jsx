@@ -248,7 +248,16 @@ export default function App() {
           throw new Error("Open NEXMINE from @GetNexMineBot inside Telegram.");
         }
         const authRes = await api.authTelegram(initData, startParam);
-        setApiToken(authRes.token);
+        const token =
+          typeof authRes?.accessToken === "string" && authRes.accessToken.trim()
+            ? authRes.accessToken.trim()
+            : typeof authRes?.token === "string" && authRes.token.trim()
+              ? authRes.token.trim()
+              : "";
+        if (!token) {
+          throw new Error("Authentication failed: missing access token from server.");
+        }
+        setApiToken(token);
         if (!alive) return;
 
         const [meRes, streakRes] = await Promise.all([

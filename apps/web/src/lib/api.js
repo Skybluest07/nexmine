@@ -4,7 +4,11 @@ const BASE = import.meta.env.VITE_API_BASE_URL ?? "";
 let accessToken = null;
 
 export function setApiToken(token) {
-  accessToken = token;
+  accessToken = typeof token === "string" && token.trim().length > 0 ? token.trim() : null;
+}
+
+export function getApiToken() {
+  return accessToken;
 }
 
 export function makeIdempotencyKey(prefix) {

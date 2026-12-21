@@ -29,15 +29,25 @@ export async function authenticate() {
   const result = await api.authTelegram(initData, startParam);
 
   // result shape: { accessToken, refreshToken, user, isNewUser, giftClaimed, welcomeTon }
-  setApiToken(result.accessToken);
+  const token =
+    typeof result?.accessToken === "string" && result.accessToken.trim()
+      ? result.accessToken.trim()
+      : typeof result?.token === "string" && result.token.trim()
+        ? result.token.trim()
+        : "";
+  if (!token) {
+    throw new Error("Authentication failed: server did not return a valid access token.");
+  }
+
+  setApiToken(token);
   try {
-    await setSupabaseSession(result.accessToken, result.refreshToken);
+    await setSupabaseSession(token, result.refreshToken);
   } catch {
     // Optional browser Realtime session; API Bearer JWT remains authoritative
   }
 
   currentSession = {
-    accessToken: result.accessToken,
+    accessToken: token,
     user:        result.user ?? getTelegramUser(),
     isNewUser:   result.isNewUser   ?? false,  // FIX: was silently dropped before
     giftClaimed: result.giftClaimed ?? true,   // FIX: was silently dropped before

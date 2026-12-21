@@ -165,6 +165,40 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.ok(types.includes("referral_bonus"));
   });
 
+  it("regression: Telegram login returns non-empty accessToken and /me accepts Authorization Bearer token", async () => {
+    const fs = await import("node:fs");
+    const authRes = await req("/auth/telegram", {
+      method: "POST",
+      body: { initData: makeDevInitData({ id: 9001002, username: "bob_miner" }) },
+    });
+    assert.equal(authRes.status, 200);
+    assert.equal(typeof authRes.body.accessToken, "string");
+    assert.ok(authRes.body.accessToken.trim().length > 20);
+
+    // Calling /me without Authorization header must fail with 401 Missing Bearer token
+    const missingAuth = await req("/me");
+    assert.equal(missingAuth.status, 401);
+    assert.match(String(missingAuth.body.error || ""), /Missing Bearer token/i);
+
+    // Calling /me with Authorization: Bearer <accessToken> must succeed with matching user
+    const meRes = await req("/me", { token: authRes.body.accessToken });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.body.user.telegram_id, 9001002);
+
+    // Customer Mini App must extract accessToken (not bare authRes.token) before calling loadCore()
+    const appSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/App.jsx"), "utf8");
+    const authSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/lib/auth.js"), "utf8");
+    const apiSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/lib/api.js"), "utf8");
+    assert.ok(appSrc.includes("authRes?.accessToken"), "App.jsx must read authRes?.accessToken");
+    assert.ok(!appSrc.includes("setApiToken(authRes.token)"), "App.jsx must not pass authRes.token directly to setApiToken");
+    assert.ok(
+      appSrc.indexOf("setApiToken(token)") < appSrc.indexOf("loadCore()"),
+      "App.jsx must call setApiToken(token) before loadCore()"
+    );
+    assert.ok(authSrc.includes("result?.accessToken"), "auth.js must validate result?.accessToken");
+    assert.ok(apiSrc.includes("`Bearer ${accessToken}`"), "api.js must attach Authorization: Bearer <token>");
+  });
+
   it("enforces mining session lifecycle including concurrent start race guard", async () => {
     const [startA, startB] = await Promise.all([
       req("/mining/start", { method: "POST", token: userToken }),
