@@ -407,11 +407,16 @@ export async function startBot(app: Express) {
     const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
     if (!userId) return;
     const link = getMiniAppUrl(botUsername, `ref_${userId}`);
+    const shareText = encodeURIComponent("Join me on NEXMINE — Mine. Earn. Grow. Start your daily mining session!");
+    const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${shareText}`;
     await ctx.reply(
       `Your NEXMINE referral link:\n\n${link}\n\nShare it with friends to grow your mining network and unlock withdrawals.`,
       {
         reply_markup: {
-          inline_keyboard: [[buildOpenAppButton("Open NEXMINE", botUsername)]],
+          inline_keyboard: [
+            [{ text: "Share Invite Link", url: shareUrl }],
+            [buildOpenAppButton("Open NEXMINE", botUsername)],
+          ],
         },
       }
     );
@@ -437,7 +442,14 @@ export async function startBot(app: Express) {
     const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
     await ctx.answerCallbackQuery();
     if (userId) {
-      await ctx.reply(`Your referral link:\n${getMiniAppUrl(botUsername, `ref_${userId}`)}`);
+      const link = getMiniAppUrl(botUsername, `ref_${userId}`);
+      const shareText = encodeURIComponent("Join me on NEXMINE — Mine. Earn. Grow. Start your daily mining session!");
+      const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${shareText}`;
+      await ctx.reply(`Your referral link:\n${link}`, {
+        reply_markup: {
+          inline_keyboard: [[{ text: "Share Invite Link", url: shareUrl }]],
+        },
+      });
     }
   });
 

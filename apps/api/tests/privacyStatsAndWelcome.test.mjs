@@ -301,4 +301,69 @@ describe("NEXMINE Privacy, Private Stats, Navigation & Welcome GIF", () => {
     assert.equal(second.body.isNewUser, false);
     assert.equal(first.body.user.id, second.body.user.id);
   });
+
+  it("returns server-confirmed reward and blocks duplicate welcome gift claims", async () => {
+    const signup = await req("/auth/telegram", {
+      method: "POST",
+      body: { initData: makeDevInitData({ id: 9200123, username: "gift_tester" }) },
+    });
+    assert.equal(signup.status, 200);
+    const token = signup.body.accessToken;
+
+    const first = await req("/auth/claim-gift", { method: "POST", token });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.ok, true);
+    assert.equal(first.body.alreadyClaimed, false);
+    assert.equal(typeof first.body.welcomeTon, "number");
+    assert.equal(typeof first.body.tonBalance, "number");
+
+    const second = await req("/auth/claim-gift", { method: "POST", token });
+    assert.equal(second.status, 200);
+    assert.equal(second.body.ok, true);
+    assert.equal(second.body.alreadyClaimed, true);
+    assert.equal(second.body.tonBalance, first.body.tonBalance);
+  });
+
+  it("preserves NovaMine parity upgrades across Home, Shop, Team, Games, Popups, and Bot", () => {
+    const appSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/App.jsx"), "utf8");
+    const popupsSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/components/Popups.jsx"), "utf8");
+    const botSrc = fs.readFileSync(path.resolve(__dirname, "../src/bot/index.ts"), "utf8");
+
+    // Home tier progression, gift glow/chevron, withdrawal unlock counter, and Free NXP shortcut
+    assert.ok(appSrc.includes("NOVA_POWER_TIERS"));
+    assert.ok(appSrc.includes("nm-tier-prog"));
+    assert.ok(appSrc.includes("nm-gift-banner-glow") && appSrc.includes("nm-gift-chevron"));
+    assert.ok(appSrc.includes("Withdrawal Unlock Referrals"));
+    assert.ok(appSrc.includes("Free NXP"));
+    // Shop power-after-purchase preview, projected daily rate & auto verification trust badge (no manual tx hash UI)
+    assert.ok(appSrc.includes("nm-shop-delta"));
+    assert.ok(appSrc.includes("New Daily Rate"));
+    assert.ok(appSrc.includes("Automatic on-chain TON verification"));
+    assert.ok(!/Submit tx hash manually/i.test(appSrc));
+    // Team visible referral link, inline copy feedback, withdrawal unlock progress bar, checklist, per-member progress, empty state & inline milestones
+    assert.ok(appSrc.includes("nm-link-preview"));
+    assert.ok(appSrc.includes("copiedLink") && appSrc.includes("Link Copied!"));
+    assert.ok(appSrc.includes("Withdrawal Unlock Progress"));
+    assert.ok(appSrc.includes("ACTIVE FRIEND MEANS:"));
+    assert.ok(appSrc.includes("nm-ref-prog"));
+    assert.ok(appSrc.includes("No team members yet"));
+    assert.ok(appSrc.includes("Invite Milestones"));
+    // Games & Tasks polish
+    assert.ok(appSrc.includes("nm-dice-grid"));
+    assert.ok(appSrc.includes("nm-payout-row") && appSrc.includes("jackpot"));
+    assert.ok(appSrc.includes("NXP left"));
+    // Popups: Gift shake + server-confirmed amount, Streak TON/NXP + progress, Swap vertical stack & inline done, Withdraw checklist/shortfall/done + history
+    assert.ok(popupsSrc.includes("claimedInfo?.welcomeTon"));
+    assert.ok(popupsSrc.includes("nm-gift-box") && popupsSrc.includes("shaking"));
+    assert.ok(popupsSrc.includes("is-ton") && popupsSrc.includes("is-nxp"));
+    assert.ok(popupsSrc.includes("Next TON:"));
+    assert.ok(popupsSrc.includes("nm-quick-pcts"));
+    assert.ok(popupsSrc.includes("FROM (Wallet Hashes)") && popupsSrc.includes("YOU RECEIVE (TON)"));
+    assert.ok(popupsSrc.includes("Swapped +") && popupsSrc.includes("Swap Hashes → TON before withdrawing"));
+    assert.ok(popupsSrc.includes("ACTIVE FRIEND MEANS:") && popupsSrc.includes("activeDaysRequired"));
+    assert.ok(popupsSrc.includes("Request Submitted!") && popupsSrc.includes("nm-shortfall"));
+    assert.ok(popupsSrc.includes("View Payout History"));
+    // Bot share invite button
+    assert.ok(botSrc.includes("Share Invite Link"));
+  });
 });

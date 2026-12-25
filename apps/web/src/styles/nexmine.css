@@ -1733,12 +1733,343 @@ button:focus-visible, input:focus-visible {
   }
 }
 
+/* ── NovaMine Parity & Premium UX Upgrades ────────────────────────────────── */
+.nm-tier-prog {
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(245, 200, 66, 0.16);
+}
+
+.nm-tier-prog .nm-progress {
+  height: 7px;
+  margin-top: 6px;
+}
+
+.nm-shop-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(245, 200, 66, 0.12);
+  border: 1px solid var(--border-gold);
+  color: var(--gold);
+  flex-shrink: 0;
+}
+
+.nm-shop-delta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: rgba(57, 255, 138, 0.06);
+  border: 1px solid rgba(57, 255, 138, 0.18);
+  font-size: 11.5px;
+}
+
+.nm-shop-trust {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(57, 255, 138, 0.08);
+  border: 1px solid rgba(57, 255, 138, 0.22);
+  color: var(--green);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.nm-link-preview {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  word-break: break-all;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.nm-quick-pcts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.nm-pct-btn {
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  border-radius: 9px;
+  padding: 6px 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.nm-pct-btn:hover,
+.nm-pct-btn.active {
+  border-color: var(--border-gold);
+  background: rgba(245, 200, 66, 0.14);
+  color: var(--gold);
+}
+
+.nm-payout-row.jackpot {
+  border-color: var(--border-gold);
+  background: rgba(245, 200, 66, 0.09);
+}
+
+.nm-dice-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.nm-dice-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 4px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--gold);
+  font-weight: 700;
+}
+
+.nm-dice-tile.active {
+  border-color: var(--green);
+  background: rgba(57, 255, 138, 0.12);
+  box-shadow: 0 0 14px rgba(57, 255, 138, 0.22);
+}
+
+.nm-streak-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 11.5px;
+}
+
+.nm-streak-legend {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.nm-legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.nm-streak-cell {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  transition: transform 0.16s ease, border-color 0.16s ease;
+}
+
+.nm-streak-cell.is-ton:not(.claimed):not(.today) {
+  border-color: rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.09);
+  color: #7dd3fc;
+}
+
+.nm-streak-cell.is-nxp:not(.claimed):not(.today) {
+  border-color: rgba(245, 200, 66, 0.22);
+  background: rgba(245, 200, 66, 0.05);
+  color: #fde68a;
+}
+
+.nm-streak-cell.missed {
+  opacity: 0.42;
+}
+
+.nm-streak-cell.today-btn {
+  cursor: pointer;
+  transform: scale(1.04);
+}
+
+.nm-streak-cell.today-btn:hover {
+  transform: scale(1.08);
+}
+
+@keyframes giftShake {
+  0%, 100% { transform: rotate(0deg) scale(1); }
+  20% { transform: rotate(-10deg) scale(1.08); }
+  40% { transform: rotate(10deg) scale(1.12); }
+  60% { transform: rotate(-8deg) scale(1.14); }
+  80% { transform: rotate(8deg) scale(1.1); }
+}
+
+.nm-gift-box.shaking {
+  animation: giftShake 0.38s ease-in-out infinite;
+}
+
+@keyframes rewardPop {
+  0% { transform: scale(0.84); opacity: 0; }
+  60% { transform: scale(1.06); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.nm-gift-reveal {
+  animation: rewardPop 0.42s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards;
+}
+
+/* ── NovaMine Deep Parity Upgrades ───────────────────────────────────────── */
+@keyframes giftBannerGlow {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(245, 200, 66, 0.08); }
+  50% { box-shadow: 0 0 18px 2px rgba(245, 200, 66, 0.22); }
+}
+
+.nm-banner.gift.nm-gift-banner-glow {
+  animation: giftBannerGlow 2.8s ease-in-out infinite;
+  cursor: pointer;
+}
+
+.nm-gift-chevron {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--gold);
+  line-height: 1;
+}
+
+.nm-shop-delta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.nm-swap-box {
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  padding: 12px 13px;
+}
+
+.nm-swap-box.receive {
+  background: rgba(57, 255, 138, 0.05);
+  border-color: var(--border-green);
+}
+
+.nm-swap-label {
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.nm-swap-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.nm-swap-arrow {
+  text-align: center;
+  color: var(--gold);
+  font-size: 16px;
+  line-height: 1;
+  margin: -2px 0;
+}
+
+.nm-qual-checklist {
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-top: 10px;
+}
+
+.nm-qual-checklist-title {
+  font-family: var(--font-display);
+  font-size: 10px;
+  letter-spacing: 0.09em;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.nm-qual-checklist-items {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.nm-done-box {
+  background: rgba(57, 255, 138, 0.08);
+  border: 1px solid var(--border-green);
+  border-radius: 14px;
+  padding: 22px 16px;
+  text-align: center;
+}
+
+.nm-btn.copied {
+  background: rgba(57, 255, 138, 0.12) !important;
+  border-color: var(--green) !important;
+  color: var(--green) !important;
+}
+
+.nm-empty-team {
+  padding: 22px 12px;
+  text-align: center;
+}
+
+.nm-ref-prog {
+  margin-top: 5px;
+  width: 100%;
+  min-width: 120px;
+}
+
+.nm-shortfall {
+  font-size: 11px;
+  margin-top: 5px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .nm-core-ring-conic,
   .nm-core-particle,
   .nm-core-pulse-ring,
   .nm-progress-fill,
-  .nm-order-step.active .nm-order-dot {
+  .nm-order-step.active .nm-order-dot,
+  .nm-gift-box.shaking,
+  .nm-gift-reveal,
+  .nm-banner.gift.nm-gift-banner-glow {
     animation: none !important;
   }
 }

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { TonConnectButton, useTonAddress, useTonConnectUI } from "@tonconnect/ui-react";
-import { DICE, MINING, SLOTS, tierFromNova } from "@novamine/shared";
+import { DICE, MINING, NOVA_POWER_TIERS, SLOTS, tierFromNova } from "@novamine/shared";
 import { api, setApiToken } from "./lib/api.js";
 import {
   isHapticsEnabled,
@@ -249,6 +249,8 @@ export default function App() {
   // Active automatic TON purchase order tracker (persists across polling)
   const [activeOrder, setActiveOrder] = useState(null);
   const lastConfirmedOrderRef = useRef(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const copyTimerRef = useRef(null);
 
   const toast = useCallback((message, kind = "ok") => {
     setToastMsg({ message, kind });
@@ -411,6 +413,7 @@ export default function App() {
       alive = false;
       autoPopupTimers.forEach(clearTimeout);
       clearTimeout(toastTimer.current);
+      clearTimeout(copyTimerRef.current);
     };
   }, [loadCore]);
 
@@ -507,6 +510,20 @@ export default function App() {
 
   const powerInfo = useMemo(() => powerBreakdownFromUser(user), [user]);
   const tier = useMemo(() => tierFromNova(user?.nova ?? 0), [user?.nova]);
+  const nextTierInfo = useMemo(() => {
+    const curNova = Number(user?.nova ?? 0);
+    const asc = [...NOVA_POWER_TIERS].sort((a, b) => a.minNova - b.minNova);
+    const next = asc.find((t) => t.minNova > curNova) ?? null;
+    if (!next) return { nextTier: null, remainingNova: 0, progressPct: 100 };
+    const prevMin = Number(tier?.minNova ?? 0);
+    const span = Math.max(1, next.minNova - prevMin);
+    const pct = Math.min(100, Math.max(0, Math.round(((curNova - prevMin) / span) * 100)));
+    return {
+      nextTier: next,
+      remainingNova: Math.max(0, next.minNova - curNova),
+      progressPct: pct,
+    };
+  }, [user?.nova, tier?.minNova]);
   const miningMetrics = useMemo(() => {
     if (me?.miningMetrics) return me.miningMetrics;
     return MINING.calculateMiningMetrics({
@@ -621,6 +638,7 @@ export default function App() {
       haptic("success");
       toast(`Swapped for +${tonOut.toFixed(6)} TON!`, "ok");
       await loadCore();
+      return res;
     } catch (err) {
       playSound("error");
       haptic("error");
@@ -643,10 +661,11 @@ export default function App() {
   }
 
   async function handleClaimGift() {
-    await api.claimGift();
+    const res = await api.claimGift();
     playSound("achievement");
     haptic("success");
     await loadCore();
+    return res;
   }
 
   async function handleClaimStreak(day) {
@@ -980,7 +999,13 @@ export default function App() {
 
   function handleCopyInvite() {
     copyText(inviteLink)
-      .then(() => toast("Invite link copied!", "ok"))
+      .then(() => {
+        setCopiedLink(true);
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopiedLink(false), 2000);
+        haptic("light");
+        toast("Invite link copied!", "ok");
+      })
       .catch(() => toast("Could not copy link.", "err"));
   }
 
@@ -1095,7 +1120,7 @@ export default function App() {
           {tab === "home" && (
             <>
               {user && !user.gift_claimed && (
-                <div className="nm-banner gift" onClick={() => setShowGift(true)}>
+                <div className="nm-banner gift nm-gift-banner-glow" onClick={() => setShowGift(true)}>
                   <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                     <span style={{ fontSize: 28 }}>🎁</span>
                     <div>
@@ -1107,7 +1132,10 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                  <span className="nm-btn nm-btn-gold nm-btn-sm">OPEN</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span className="nm-btn nm-btn-gold nm-btn-sm">OPEN</span>
+                    <span className="nm-gift-chevron" aria-hidden="true">›</span>
+                  </div>
                 </div>
               )}
 
@@ -1313,6 +1341,30 @@ export default function App() {
                     <div className="nm-stat-val">+{tonPerMonth.toFixed(3)}</div>
                   </div>
                 </div>
+
+                <div className="nm-tier-prog">
+                  <div className="nm-row" style={{ fontSize: 11.5 }}>
+                    <span style={{ fontWeight: 700, color: "var(--gold)" }}>
+                      {tier.emoji} {tier.label} Tier
+                    </span>
+                    <span className="nm-mono nm-muted" style={{ fontSize: 10.5 }}>
+                      {nextTierInfo.nextTier
+                        ? `${fmtNum(nextTierInfo.remainingNova)} NXP → ${nextTierInfo.nextTier.label} (${fmtNum(nextTierInfo.nextTier.power)} PWR)`
+                        : "Max Tier Unlocked"}
+                    </span>
+                  </div>
+                  <div className="nm-progress">
+                    <div className="nm-progress-fill" style={{ width: `${nextTierInfo.progressPct}%` }} />
+                  </div>
+                  <div className="nm-row" style={{ fontSize: 11, marginTop: 8 }}>
+                    <span className="nm-muted">Withdrawal Unlock Referrals</span>
+                    <span className={`nm-mono ${qualifiedFriends >= requiredRefs ? "nm-green" : "nm-gold"}`}>
+                      {qualifiedFriends >= requiredRefs
+                        ? `✓ ${qualifiedFriends}/${requiredRefs} Active`
+                        : `${qualifiedFriends}/${requiredRefs} Active Friends`}
+                    </span>
+                  </div>
+                </div>
               </div>
 
               {/* 5. Daily Check-In & Personal Rewards */}
@@ -1362,11 +1414,11 @@ export default function App() {
                   className="nm-shortcut-tile"
                   onClick={() => {
                     setTab("tasks");
-                    setTasksSub("tasks");
+                    setTasksSub("games");
                   }}
                 >
                   <Icon name="tasks" size={18} />
-                  <span>Tasks</span>
+                  <span>Free NXP</span>
                 </button>
               </div>
             </>
@@ -1388,6 +1440,9 @@ export default function App() {
                     Connected: {connectedAddress.slice(0, 8)}...{connectedAddress.slice(-6)}
                   </div>
                 )}
+                <div className="nm-shop-trust">
+                  <Icon name="check" size={12} /> Automatic on-chain TON verification
+                </div>
               </div>
 
               {activeOrder && (
@@ -1481,47 +1536,83 @@ export default function App() {
                   <div className="nm-muted">No upgrade packs are currently available.</div>
                 </div>
               ) : (
-                (shopData.tiers ?? []).map((tierItem) => (
-                  <div key={tierItem.id} className={`nm-shop-card ${tierItem.hot ? "hot" : ""}`}>
-                    {tierItem.hot && <span className="nm-badge">BEST VALUE</span>}
-                    <div className="nm-row" style={{ marginBottom: 8 }}>
-                      <div>
-                        <div style={{ fontFamily: "var(--font-display)", fontSize: 16, fontWeight: 800, color: "var(--text)" }}>
-                          {tierItem.label}
+                (shopData.tiers ?? []).map((tierItem) => {
+                  const addedPower = Number(tierItem.novaPower ?? 0);
+                  const projectedTotal = powerInfo.total + addedPower;
+                  const projectedMetrics = MINING.calculateMiningMetrics({
+                    basePower: powerInfo.basePower,
+                    purchasedPower: powerInfo.purchasedPower + addedPower,
+                    bonusPower: powerInfo.bonusPower,
+                    multiplier,
+                    swapRate,
+                    sessionHours,
+                    tierList: shopData?.tiers?.length ? shopData.tiers : undefined,
+                  });
+                  const dailyDelta = Math.max(0, Number(projectedMetrics.tonPerDay ?? 0) - tonPerDay);
+                  return (
+                    <div key={tierItem.id} className={`nm-shop-card ${tierItem.hot ? "hot" : ""}`}>
+                      {tierItem.hot && <span className="nm-badge">BEST VALUE</span>}
+                      <div className="nm-row" style={{ marginBottom: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                          <span className="nm-shop-icon">
+                            <Icon name="zap" size={18} />
+                          </span>
+                          <div>
+                            <div style={{ fontFamily: "var(--font-display)", fontSize: 16, fontWeight: 800, color: "var(--text)" }}>
+                              {tierItem.label}
+                            </div>
+                            <div className="nm-mono nm-gold" style={{ fontSize: 12 }}>
+                              +{fmtNum(addedPower)} Power & NXP
+                            </div>
+                          </div>
                         </div>
-                        <div className="nm-mono nm-gold" style={{ fontSize: 12 }}>
-                          +{fmtNum(tierItem.novaPower)} Power & NXP
+                        <div style={{ textAlign: "right" }}>
+                          <div className="nm-mono nm-green" style={{ fontSize: 17, fontWeight: 700 }}>
+                            {tierItem.priceTon} TON
+                          </div>
                         </div>
                       </div>
-                      <div style={{ textAlign: "right" }}>
-                        <div className="nm-mono nm-green" style={{ fontSize: 17, fontWeight: 700 }}>
-                          {tierItem.priceTon} TON
-                        </div>
-                      </div>
-                    </div>
 
-                    <div className="nm-grid-2" style={{ marginBottom: 10 }}>
-                      <div className="nm-stat-box">
-                        <div className="nm-stat-label">Est. Daily</div>
-                        <div className="nm-stat-val nm-green">+{Number(tierItem.dailyTon ?? 0).toFixed(5)} TON</div>
+                      <div className="nm-shop-delta nm-shop-delta-stack">
+                        <div className="nm-row" style={{ width: "100%" }}>
+                          <span className="nm-muted">Your Power</span>
+                          <span className="nm-mono">
+                            {fmtNum(powerInfo.total)} → <strong className="nm-green">{fmtNum(projectedTotal)} PWR</strong>
+                          </span>
+                        </div>
+                        <div className="nm-row" style={{ width: "100%" }}>
+                          <span className="nm-muted">New Daily Rate</span>
+                          <span className="nm-mono nm-gold">
+                            {Number(projectedMetrics.tonPerDay ?? tonPerDay).toFixed(5)} TON/day
+                          </span>
+                        </div>
                       </div>
-                      <div className="nm-stat-box">
-                        <div className="nm-stat-label">Est. 30 Days</div>
-                        <div className="nm-stat-val nm-gold">+{Number(tierItem.monthTon ?? 0).toFixed(4)} TON</div>
-                      </div>
-                    </div>
 
-                    <button
-                      type="button"
-                      className={`nm-btn nm-btn-full ${tierItem.hot ? "nm-btn-gold" : "nm-btn-green"}`}
-                      disabled={busyAction === `buy:${tierItem.id}` || cfg.maintenanceMode}
-                      onClick={() => handleBuyTier(tierItem)}
-                    >
-                      <Icon name="wallet" size={15} />
-                      {busyAction === `buy:${tierItem.id}` ? "Confirm in Wallet..." : `Buy for ${tierItem.priceTon} TON`}
-                    </button>
-                  </div>
-                ))
+                      <div className="nm-grid-2" style={{ marginBottom: 10 }}>
+                        <div className="nm-stat-box">
+                          <div className="nm-stat-label">Est. Daily</div>
+                          <div className="nm-stat-val nm-green">
+                            +{Number(tierItem.dailyTon ?? dailyDelta).toFixed(5)} TON
+                          </div>
+                        </div>
+                        <div className="nm-stat-box">
+                          <div className="nm-stat-label">Est. 30 Days</div>
+                          <div className="nm-stat-val nm-gold">+{Number(tierItem.monthTon ?? 0).toFixed(4)} TON</div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        className={`nm-btn nm-btn-full ${tierItem.hot ? "nm-btn-gold" : "nm-btn-green"}`}
+                        disabled={busyAction === `buy:${tierItem.id}` || cfg.maintenanceMode}
+                        onClick={() => handleBuyTier(tierItem)}
+                      >
+                        <Icon name="wallet" size={15} />
+                        {busyAction === `buy:${tierItem.id}` ? "Confirm in Wallet..." : `Buy for ${tierItem.priceTon} TON`}
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </>
           )}
@@ -1586,30 +1677,137 @@ export default function App() {
                   <button type="button" className="nm-btn nm-btn-gold nm-btn-sm" onClick={handleShareInvite}>
                     <Icon name="share" size={14} /> Share Link
                   </button>
-                  <button type="button" className="nm-btn nm-btn-outline-gold nm-btn-sm" onClick={handleCopyInvite}>
-                    <Icon name="copy" size={14} /> Copy Link
+                  <button
+                    type="button"
+                    className={`nm-btn nm-btn-outline-gold nm-btn-sm ${copiedLink ? "copied" : ""}`}
+                    onClick={handleCopyInvite}
+                  >
+                    <Icon name="copy" size={14} /> {copiedLink ? "✓ Link Copied!" : "Copy Link"}
                   </button>
                 </div>
+
+                {inviteLink && (
+                  <div className="nm-link-preview" aria-label="Your referral link">
+                    {inviteLink}
+                  </div>
+                )}
+
+                <div className="nm-tier-prog">
+                  <div className="nm-row" style={{ fontSize: 11.5 }}>
+                    <span className="nm-muted">Withdrawal Unlock Progress</span>
+                    <span className={`nm-mono ${qualifiedFriends >= requiredRefs ? "nm-green" : "nm-gold"}`}>
+                      {qualifiedFriends >= requiredRefs
+                        ? `✓ Unlocked (${qualifiedFriends}/${requiredRefs})`
+                        : `${qualifiedFriends} / ${requiredRefs} Active`}
+                    </span>
+                  </div>
+                  <div className="nm-progress">
+                    <div
+                      className="nm-progress-fill"
+                      style={{ width: `${Math.min(100, (qualifiedFriends / Math.max(1, requiredRefs)) * 100)}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="nm-qual-checklist">
+                  <div className="nm-qual-checklist-title">ACTIVE FRIEND MEANS:</div>
+                  <div className="nm-qual-checklist-items">
+                    <span>✅ Joined via your referral link</span>
+                    <span>✅ Has logged in at least once</span>
+                    <span>
+                      ✅ Mined for{" "}
+                      <strong className="nm-gold">
+                        {referrals?.activeDaysRequired ?? me?.referrals?.activeDaysRequired ?? 10}+ days
+                      </strong>{" "}
+                      this month
+                    </span>
+                  </div>
+                </div>
               </div>
+
+              {(referrals?.milestones ?? []).length > 0 && (() => {
+                const validRefs = referrals?.qualified ?? qualifiedFriends;
+                const claimableMs = referrals.milestones.find(
+                  (m) => validRefs >= m.count && !milestonesClaimed.includes(m.count)
+                );
+                const nextMs =
+                  claimableMs ??
+                  referrals.milestones.find((m) => !milestonesClaimed.includes(m.count)) ??
+                  referrals.milestones[referrals.milestones.length - 1];
+                const unlocked = validRefs >= nextMs.count;
+                const claimed = milestonesClaimed.includes(nextMs.count);
+                const msPct = Math.min(100, (validRefs / Math.max(1, nextMs.count)) * 100);
+                return (
+                  <div className={`nm-card ${unlocked && !claimed ? "nm-card-gold" : ""}`}>
+                    <div className="nm-row" style={{ marginBottom: 6 }}>
+                      <div>
+                        <div className="nm-card-title" style={{ marginBottom: 2 }}>Invite Milestones</div>
+                        <div className="nm-muted" style={{ fontSize: 12 }}>
+                          {claimed
+                            ? "All invite milestones claimed!"
+                            : `${nextMs.count} Active Friend${nextMs.count === 1 ? "" : "s"} → `}
+                          {!claimed && <strong className="nm-gold">+{fmtNum(nextMs.reward)} NXP</strong>}
+                        </div>
+                      </div>
+                      {unlocked && !claimed ? (
+                        <button
+                          type="button"
+                          className="nm-btn nm-btn-gold nm-btn-sm"
+                          disabled={busyAction === `ms:${nextMs.count}`}
+                          onClick={() => handleClaimMilestone(nextMs.count)}
+                        >
+                          {busyAction === `ms:${nextMs.count}` ? "..." : "Claim"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="nm-btn nm-btn-outline-gold nm-btn-sm"
+                          onClick={() => {
+                            setTab("tasks");
+                            setTasksSub("milestones");
+                          }}
+                        >
+                          All Goals →
+                        </button>
+                      )}
+                    </div>
+                    <div className="nm-progress">
+                      <div className="nm-progress-fill" style={{ width: `${msPct}%` }} />
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="nm-card">
                 <div className="nm-card-title">Your Team ({referrals?.list?.length ?? 0})</div>
                 {!referrals || (referrals.list ?? []).length === 0 ? (
-                  <div className="nm-muted" style={{ fontSize: 13 }}>
-                    No referrals yet. Share your link to grow your team and unlock TON withdrawals ({qualifiedFriends}/{requiredRefs}).
+                  <div className="nm-empty-team">
+                    <div style={{ fontSize: 34, marginBottom: 8 }}>👥</div>
+                    <div className="nm-muted" style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      No team members yet
+                    </div>
+                    <div className="nm-dim" style={{ fontSize: 12, marginTop: 4 }}>
+                      Share your link to grow your team and unlock TON withdrawals ({qualifiedFriends}/{requiredRefs}).
+                    </div>
                   </div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     {referrals.list.map((r) => {
                       const name = r.referred?.first_name || r.referred?.username || "Miner";
+                      const reqDays = Math.max(1, Number(referrals.activeDaysRequired ?? 10));
+                      const activeDays = Number(r.active_days_this_month ?? 0);
+                      const memberPct = Math.min(100, Math.round((activeDays / reqDays) * 100));
                       return (
                         <div key={r.id} className="nm-list-item">
-                          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
                             <Avatar name={name} url={r.referred?.photo_url} />
-                            <div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ fontWeight: 700 }}>{name}</div>
                               <div className="nm-dim nm-mono" style={{ fontSize: 11 }}>
-                                {r.active_days_this_month ?? 0} / {referrals.activeDaysRequired} active days
+                                {activeDays} / {reqDays} active days
+                              </div>
+                              <div className="nm-progress nm-ref-prog">
+                                <div className="nm-progress-fill" style={{ width: `${memberPct}%` }} />
                               </div>
                             </div>
                           </div>
@@ -1658,7 +1856,12 @@ export default function App() {
                   {/* Fruit Slots */}
                   <div className="nm-card nm-card-gold">
                     <div className="nm-row">
-                      <span className="nm-card-title" style={{ margin: 0 }}>NEX Fruit Slots</span>
+                      <div>
+                        <span className="nm-card-title" style={{ margin: 0 }}>NEX Fruit Slots</span>
+                        <div className="nm-dim" style={{ fontSize: 11, marginTop: 1 }}>
+                          Spin · Win NXP · Cooldown 25s–2h
+                        </div>
+                      </div>
                       <span className="nm-mono nm-dim" style={{ fontSize: 11 }}>
                         {slotCooldownMs > 0 ? `Next: ${fmtCountdown(slotCooldownMs)}` : "READY"}
                       </span>
@@ -1699,7 +1902,7 @@ export default function App() {
 
                     <div className="nm-payout-grid">
                       {Object.entries(SLOTS.SYMBOL_META).map(([k, meta]) => (
-                        <div key={k} className="nm-payout-row">
+                        <div key={k} className={`nm-payout-row ${meta.triple >= 25 ? "jackpot" : ""}`}>
                           <span>{meta.emoji}{meta.emoji}{meta.emoji}</span>
                           <span className="nm-gold">+{meta.triple} NXP</span>
                         </div>
@@ -1714,9 +1917,14 @@ export default function App() {
                   {/* Daily Roll Dice */}
                   <div className="nm-card nm-card-green">
                     <div className="nm-row">
-                      <span className="nm-card-title" style={{ margin: 0, color: "var(--green)" }}>
-                        Daily Roll Dice
-                      </span>
+                      <div>
+                        <span className="nm-card-title" style={{ margin: 0, color: "var(--green)" }}>
+                          Daily Roll Dice
+                        </span>
+                        <div className="nm-dim" style={{ fontSize: 11, marginTop: 1 }}>
+                          Roll once every UTC day · Win NXP
+                        </div>
+                      </div>
                       <span className="nm-mono nm-dim" style={{ fontSize: 11 }}>
                         {me?.dice?.todayRolled ? "CLAIMED TODAY" : "1 ROLL / DAY"}
                       </span>
@@ -1751,13 +1959,16 @@ export default function App() {
                         : "Roll Daily Die"}
                     </button>
 
-                    <div className="nm-payout-grid">
-                      {[1, 2, 3, 4, 5, 6].map((v) => (
-                        <div key={v} className="nm-payout-row">
-                          <span>Roll {v}</span>
-                          <span className="nm-gold">+{DICE.rewardFor(v)} NXP</span>
-                        </div>
-                      ))}
+                    <div className="nm-dice-grid">
+                      {[1, 2, 3, 4, 5, 6].map((v) => {
+                        const isRolled = Boolean(me?.dice?.todayRolled || lastDiceWin !== null) && Number(me?.dice?.todayValue ?? diceVal) === v;
+                        return (
+                          <div key={v} className={`nm-dice-tile ${isRolled ? "active" : ""}`}>
+                            <DiceFace value={v} size={26} />
+                            <span className={isRolled ? "nm-green" : "nm-gold"}>+{DICE.rewardFor(v)} NXP</span>
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
                 </>
@@ -1766,6 +1977,28 @@ export default function App() {
               {/* ── Sub-tab: Tasks ─────────────────────────────────────── */}
               {tasksSub === "tasks" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {tasks.length > 0 && (() => {
+                    const doneCount = tasks.filter((t) => Boolean(t.done ?? t.completed)).length;
+                    const remainingNxp = tasks
+                      .filter((t) => !(t.done ?? t.completed))
+                      .reduce((sum, t) => sum + Number(t.reward ?? 0), 0);
+                    const pct = Math.round((doneCount / tasks.length) * 100);
+                    return (
+                      <div className="nm-card" style={{ padding: 11 }}>
+                        <div className="nm-row" style={{ fontSize: 12, marginBottom: 6 }}>
+                          <span className="nm-muted">
+                            Completed: <strong className="nm-green nm-mono">{doneCount}/{tasks.length}</strong>
+                          </span>
+                          <span className="nm-mono nm-gold">
+                            {remainingNxp > 0 ? `${fmtNum(remainingNxp)} NXP left` : "All Complete!"}
+                          </span>
+                        </div>
+                        <div className="nm-progress">
+                          <div className="nm-progress-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {tasks.length === 0 ? (
                     <div className="nm-card" style={{ textAlign: "center" }}>
                       <div className="nm-muted">No active tasks available right now.</div>
@@ -2088,11 +2321,17 @@ export default function App() {
             minWithdrawTon={minWithdrawTon}
             qualifiedFriends={qualifiedFriends}
             requiredRefs={requiredRefs}
+            activeDaysRequired={referrals?.activeDaysRequired ?? me?.referrals?.activeDaysRequired ?? 10}
             connectedAddress={connectedAddress}
             enabled={cfg.withdrawalsEnabled !== false && !cfg.maintenanceMode}
             onWithdraw={handleWithdraw}
             onGoSwap={() => setShowSwap(true)}
             onInvite={() => setTab("team")}
+            onViewHistory={() => {
+              setTab("tasks");
+              setTasksSub("history");
+              setHistSub("withdrawals");
+            }}
             onClose={() => setShowWithdraw(false)}
           />
         )}

@@ -61,8 +61,33 @@ authRouter.post("/telegram", async (req, res, next) => {
 authRouter.post("/claim-gift", requireAuth, async (req: any, res, next) => {
   try {
     const userId = req.auth!.sub;
-    await supabaseAdmin.from("users").update({ gift_claimed: true }).eq("id", userId);
-    res.json({ ok: true });
+    const { data: userRow, error: selErr } = await supabaseAdmin
+      .from("users")
+      .select("gift_claimed, ton_balance")
+      .eq("id", userId)
+      .maybeSingle();
+    if (selErr) throw selErr;
+    if (!userRow) return res.status(404).json({ error: "User not found" });
+
+    const { getPlatformConfig } = await import("../services/configService.js");
+    const cfg = await getPlatformConfig();
+    const welcomeTon = Number(cfg.welcome_ton ?? 1.5);
+    const alreadyClaimed = Boolean(userRow.gift_claimed);
+
+    if (!alreadyClaimed) {
+      await supabaseAdmin
+        .from("users")
+        .update({ gift_claimed: true })
+        .eq("id", userId)
+        .eq("gift_claimed", false);
+    }
+
+    res.json({
+      ok: true,
+      alreadyClaimed,
+      welcomeTon,
+      tonBalance: Number(userRow.ton_balance ?? 0),
+    });
   } catch (err) {
     next(err);
   }
