@@ -115,7 +115,7 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     if (serverProc && !serverProc.killed) serverProc.kill("SIGTERM");
   });
 
-  it("health, shop catalog, leaderboard, and activity endpoints respond cleanly", async () => {
+  it("health, shop catalog respond cleanly while public leaderboard & activity are closed for privacy", async () => {
     const health = await req("/health");
     assert.equal(health.status, 200);
     assert.equal(health.body.ok, true);
@@ -128,12 +128,12 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.equal(shop.body.tonVerificationConfigured, false);
 
     const lb = await req("/leaderboard");
-    assert.equal(lb.status, 200);
-    assert.ok(Array.isArray(lb.body.top));
+    assert.equal(lb.status, 410);
+    assert.equal(lb.body.code, "LEADERBOARD_REMOVED");
 
     const act = await req("/leaderboard/activity");
-    assert.equal(act.status, 200);
-    assert.ok(Array.isArray(act.body.items));
+    assert.equal(act.status, 410);
+    assert.equal(act.body.code, "PUBLIC_ACTIVITY_REMOVED");
   });
 
   it("registers users with welcome bonus and referral bonus in immutable ledger", async () => {
@@ -246,26 +246,31 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     );
   });
 
-  it("does not auto-credit unverified shop purchases and rejects duplicate txHash replay", async () => {
+  it("retires manual POST /shop/buy (410) and enforces server-side wallet check on POST /shop/orders", async () => {
     const shop = await req("/shop");
     const tierId = shop.body.tiers[0].id;
     const txHash = "0xtest_unverified_tx_hash_1234567890abcdef";
 
-    const buy1 = await req("/shop/buy", {
+    // Manual tx submission must be permanently disabled
+    const legacyBuy = await req("/shop/buy", {
       method: "POST",
       token: userToken,
       body: { tierId, txHash },
     });
-    assert.equal(buy1.status, 200);
-    assert.equal(buy1.body.status, "pending");
-    assert.equal(buy1.body.verificationStatus, "unconfigured");
+    assert.equal(legacyBuy.status, 410);
 
-    const buyDup = await req("/shop/buy", {
+    // Purchase intent creation must refuse when TON_WALLET_ADDRESS is unconfigured
+    const orderTry = await req("/shop/orders", {
       method: "POST",
       token: userToken,
-      body: { tierId, txHash },
+      body: { tierId, priceTon: 0.0001 },
     });
-    assert.equal(buyDup.status, 409);
+    assert.equal(orderTry.status, 503);
+
+    // GET /shop/orders returns authenticated user's order list cleanly
+    const ordersList = await req("/shop/orders", { token: userToken });
+    assert.equal(ordersList.status, 200);
+    assert.ok(Array.isArray(ordersList.body.orders));
   });
 
   it("validates swap insufficient funds and withdrawal rules", async () => {
@@ -487,24 +492,24 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.ok(Math.abs(boostDelta - tier875.dailyTon) < 0.002, `expected boost ~${tier875.dailyTon}, got ${boostDelta}`);
     assert.ok(withTier < 0.5, `unexpected inflated dailyTon: ${withTier}`);
 
-    // Admin confirm pending purchase assigns purchased_mining_power separately
-    const pendingRes = await req("/api/admin/purchases?status=pending", { token: adminToken });
-    assert.equal(pendingRes.status, 200);
-    assert.ok(pendingRes.body.purchases.length >= 1);
-    const purchaseId = pendingRes.body.purchases[0].id;
-    const confirmRes = await req(`/api/admin/purchases/${purchaseId}`, {
+    // Routine manual admin confirm endpoint must be permanently retired (410 Gone)
+    const manualAdminConfirm = await req("/api/admin/purchases/any-id", {
       method: "PATCH",
       token: adminToken,
-      body: { action: "confirm", notes: "Verified in unit test" },
+      body: { action: "confirm" },
     });
-    assert.equal(confirmRes.status, 200);
+    assert.equal(manualAdminConfirm.status, 410);
 
-    const meAfterPurchase = await req("/me", { token: userToken });
-    const purchasedPower = Number(meAfterPurchase.body.user.purchased_mining_power);
-    assert.ok(purchasedPower > 0);
+    // Admin TON monitor status endpoint must expose worker health & config cleanly
+    const monitorRes = await req("/api/admin/ton-monitor/status", { token: adminToken });
+    assert.equal(monitorRes.status, 200);
+    assert.equal(typeof monitorRes.body.health.status, "string");
+    assert.equal(typeof monitorRes.body.health.pendingOrdersCount, "number");
 
     // Updating base mining power via PATCH /me/mining-power must NOT wipe purchased_mining_power
     // and must ignore any untrusted client-supplied miningPower value.
+    const beforePatch = await req("/me", { token: userToken });
+    const purchasedPower = Number(beforePatch.body.user.purchased_mining_power);
     const patchPow = await req("/me/mining-power", {
       method: "PATCH",
       token: userToken,
@@ -546,8 +551,10 @@ describe("NEXMINE API & Owner Console integration tests", () => {
 
     const streakTry = await req(`/me/streak/${new Date().getUTCDate()}/claim`, { method: "POST", token: userToken });
     assert.equal(streakTry.status, 503);
-    const shopTry = await req("/shop/buy", { method: "POST", token: userToken, body: { tierId: "tier_8_75m", txHash: "0xmaint_test_123456" } });
+    const shopTry = await req("/shop/orders", { method: "POST", token: userToken, body: { tierId: "tier_8_75m" } });
     assert.equal(shopTry.status, 503);
+    const legacyShopTry = await req("/shop/buy", { method: "POST", token: userToken, body: { tierId: "tier_8_75m", txHash: "0xmaint_test_123456" } });
+    assert.equal(legacyShopTry.status, 503);
     const taskTry = await req("/tasks/any/claim", { method: "POST", token: userToken });
     assert.equal(taskTry.status, 503);
     const adTry = await req("/ads/session", { method: "POST", token: userToken, body: { placement: "reward_video" } });
@@ -798,10 +805,33 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     }
   });
 
-  it("verifies TON Center incoming payments strictly (rejects comment-only, bounced, wrong recipient, underpay; paginates)", async () => {
-    const { verifyTonIncomingPayment } = await import("../dist/services/tonVerify.js");
-    const wallet = "UQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJKZ";
-    const sender = "UQBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+  it("verifies TON Center incoming payments strictly (canonical CRC16, rejects comment-only, bounced, wrong recipient, underpay; paginates)", async () => {
+    const { inspectTonTransactionByHash, parseCanonicalTonAddress, crc16Ccitt } = await import("../dist/services/tonVerify.js");
+
+    // Helper to encode valid CRC16-verified friendly TON addresses
+    function encodeFriendly(tag, wc, hexHash) {
+      const payload = Buffer.alloc(34);
+      payload[0] = tag;
+      payload.writeInt8(wc, 1);
+      Buffer.from(hexHash, "hex").copy(payload, 2);
+      const crc = crc16Ccitt(payload);
+      const full = Buffer.alloc(36);
+      payload.copy(full, 0);
+      full.writeUInt16BE(crc, 34);
+      return full.toString("base64url");
+    }
+
+    const walletHex = "11".repeat(32);
+    const walletUQ = encodeFriendly(0x51, 0, walletHex);
+    const walletEQ = encodeFriendly(0x11, 0, walletHex);
+    const otherDest = encodeFriendly(0x51, 0, "33".repeat(32));
+    const sender = encodeFriendly(0x51, 0, "22".repeat(32));
+
+    assert.equal(parseCanonicalTonAddress(walletUQ), `0:${walletHex}`);
+    assert.equal(parseCanonicalTonAddress(walletEQ), `0:${walletHex}`);
+    assert.equal(parseCanonicalTonAddress(`0:${walletHex}`), `0:${walletHex}`);
+
+    const ref = "NXM-0123456789ABCDEF";
     const validHash = "a".repeat(64);
     const bouncedHash = "b".repeat(64);
     const underpayHash = "c".repeat(64);
@@ -811,25 +841,25 @@ describe("NEXMINE API & Owner Console integration tests", () => {
       {
         transaction_id: { hash: bouncedHash, lt: "100" },
         aborted: true,
-        in_msg: { source: sender, destination: wallet, value: "2000000000", message: "order:1", bounced: true },
+        in_msg: { source: sender, destination: walletEQ, value: "2000000000", message: ref, bounced: true },
       },
       {
         transaction_id: { hash: underpayHash, lt: "99" },
-        in_msg: { source: sender, destination: wallet, value: "500000000", message: "order:2" },
+        in_msg: { source: sender, destination: walletEQ, value: "500000000", message: ref },
       },
       {
         transaction_id: { hash: wrongDestHash, lt: "98" },
-        in_msg: { source: sender, destination: "UQCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", value: "2000000000", message: "order:3" },
+        in_msg: { source: sender, destination: otherDest, value: "2000000000", message: ref },
       },
       ...Array.from({ length: 47 }, (_, i) => ({
         transaction_id: { hash: String(i).padStart(64, "0"), lt: String(97 - i) },
-        in_msg: { source: sender, destination: wallet, value: "100000", message: `filler:${i}` },
+        in_msg: { source: sender, destination: walletEQ, value: "100000", message: `filler:${i}` },
       })),
     ];
     const mockTxPage2 = [
       {
         transaction_id: { hash: validHash, lt: "10" },
-        in_msg: { source: sender, destination: wallet, value: "1500000000", msg_data: { text: Buffer.from("NEXMINE:u1:tier_1", "utf8").toString("base64") } },
+        in_msg: { source: sender, destination: walletEQ, value: "1500000000", msg_data: { text: Buffer.from(ref, "utf8").toString("base64") } },
       },
     ];
 
@@ -839,46 +869,45 @@ describe("NEXMINE API & Owner Console integration tests", () => {
       return { ok: true, json: async () => ({ ok: true, result }) };
     };
 
-    // Comment-only match with bogus hash MUST NOT verify
-    const commentOnly = await verifyTonIncomingPayment({
+    const commentOnly = await inspectTonTransactionByHash({
       txHash: "bogus_client_supplied_hash_value",
       expectedAmountTon: 1.0,
-      expectedComment: "NEXMINE:u1:tier_1",
-      walletAddressOverride: wallet,
+      expectedReference: ref,
+      walletAddressOverride: walletUQ,
       fetchImpl: fakeFetch,
     });
     assert.notEqual(commentOnly.status, "verified");
 
-    const bounced = await verifyTonIncomingPayment({
+    const bounced = await inspectTonTransactionByHash({
       txHash: bouncedHash,
       expectedAmountTon: 1.0,
-      walletAddressOverride: wallet,
+      walletAddressOverride: walletUQ,
       fetchImpl: fakeFetch,
     });
     assert.equal(bounced.status, "failed");
 
-    const underpaid = await verifyTonIncomingPayment({
+    const underpaid = await inspectTonTransactionByHash({
       txHash: underpayHash,
       expectedAmountTon: 1.0,
-      walletAddressOverride: wallet,
+      walletAddressOverride: walletUQ,
       fetchImpl: fakeFetch,
     });
     assert.equal(underpaid.status, "failed");
 
-    const wrongDest = await verifyTonIncomingPayment({
+    const wrongDest = await inspectTonTransactionByHash({
       txHash: wrongDestHash,
       expectedAmountTon: 1.0,
-      walletAddressOverride: wallet,
+      walletAddressOverride: walletUQ,
       fetchImpl: fakeFetch,
     });
     assert.equal(wrongDest.status, "failed");
 
-    // Found on page 2 via cursor pagination
-    const valid = await verifyTonIncomingPayment({
+    // Found on page 2 via cursor pagination; EQ destination matches UQ config canonically
+    const valid = await inspectTonTransactionByHash({
       txHash: validHash,
       expectedAmountTon: 1.5,
-      expectedComment: "NEXMINE:u1:tier_1",
-      walletAddressOverride: wallet,
+      expectedReference: ref,
+      walletAddressOverride: walletUQ,
       fetchImpl: fakeFetch,
     });
     assert.equal(valid.status, "verified");
@@ -1047,9 +1076,10 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.ok(appSrc.includes("res.hashesEarned"), "App.jsx must read res.hashesEarned");
     assert.ok(appSrc.includes("res.novaEarned"), "App.jsx must read res.novaEarned");
     assert.ok(appSrc.includes("res.tonReceived"), "App.jsx must read res.tonReceived");
-    // Tasks completion key & activity type
+    // Tasks completion key & removal of public activity feed
     assert.ok(appSrc.includes("t.done ?? t.completed"), "App.jsx must read t.done");
-    assert.ok(appSrc.includes('case "mine":'), "App.jsx describeActivity must handle 'mine'");
+    assert.ok(!appSrc.includes("describeActivity"), "App.jsx must not expose public activity feed formatter");
+    assert.ok(!appSrc.includes("Live Activity Feed"), "App.jsx must not render Live Activity Feed");
     // URL startapp fallback
     assert.ok(appSrc.includes('get("startapp")'), "App.jsx must fallback to ?startapp= URL param");
     // StreakPopup reads days and ton/nova
@@ -1168,7 +1198,7 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.equal(after.remainingMs, 0);
   });
 
-  it("exposes serverTime, miningMetrics, session snapshots, webhook diagnostics, and leaderboard IDs", async () => {
+  it("exposes serverTime, miningMetrics, session snapshots, webhook diagnostics, and keeps leaderboard closed", async () => {
     const health = await req("/health");
     assert.equal(health.status, 200);
     assert.equal(typeof health.body.webhook, "object");
@@ -1185,12 +1215,10 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.equal(typeof meRes.body.mining.estimatedHashes, "number");
 
     const lb = await req("/leaderboard");
-    assert.equal(lb.status, 200);
-    assert.ok(lb.body.top.length > 0);
-    assert.equal(typeof lb.body.top[0].id, "string");
+    assert.equal(lb.status, 410);
   });
 
-  it("supports CSPRNG slot outcome injection, GET /games/history, and activity spin handling", async () => {
+  it("supports CSPRNG slot outcome injection, GET /games/history, and keeps public activity closed", async () => {
     const { SLOTS } = await import("@novamine/shared");
     const fs = await import("node:fs");
     const deterministic = SLOTS.rollOutcome(() => 0);
@@ -1203,7 +1231,7 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     assert.ok(hist.body.history.some((i) => i.game === "dice"));
 
     const appSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/App.jsx"), "utf8");
-    assert.ok(appSrc.includes('case "spin":'), "App.jsx describeActivity must handle 'spin' events from games.ts");
+    assert.ok(!appSrc.includes("api.activity("), "App.jsx must not call removed public activity endpoint");
   });
 
   it("blocks unverified Telegram-membership task claims with pending_verification status", async () => {

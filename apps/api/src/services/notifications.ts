@@ -33,14 +33,18 @@ export function escapeTgHtml(text: unknown): string {
 
 /** Standardized NEXMINE message templates used across bot & in-app notifications. */
 export const MESSAGE_TEMPLATES = {
-  welcome: (brand: string, tagline: string, startParam?: string | null) => ({
+  welcome: (brand: string, _tagline: string, startParam?: string | null) => ({
     title: `Welcome to ${brand}`,
     body: [
-      `<b>${escapeTgHtml(brand)}</b> — ${escapeTgHtml(tagline)}`,
+      `⚡ <b>WELCOME TO ${escapeTgHtml(brand)}</b>`,
       "",
-      "Mine daily sessions to earn Hashes and NXP points, complete verified tasks, climb the rank leaderboard, and grow your network.",
+      "Your mining journey starts here.",
       "",
-      "Tap <b>Open NEXMINE</b> below to launch your mining core.",
+      "⛏ Mine NXP.",
+      "⚡ Grow your mining power.",
+      "💎 Earn rewards.",
+      "",
+      "<b>MINE. EARN. GROW.</b>",
       startParam ? `\nReferral linked: <code>${escapeTgHtml(startParam)}</code>` : "",
     ]
       .filter((line, idx, arr) => line !== "" || arr[idx - 1] !== "")
@@ -76,16 +80,34 @@ export const MESSAGE_TEMPLATES = {
     body: `Congratulations! Your base mining tier upgraded to ${label} (${power.toLocaleString()} base power).`,
   }),
   shopPurchaseSubmitted: (tierLabel: string, tonPaid: number) => ({
-    title: "Upgrade Payment Pending",
-    body: `Your ${tierLabel} order (${tonPaid} TON) has been received and is awaiting on-chain verification.`,
+    title: "Upgrade Order Created",
+    body: `Your ${tierLabel} order (${tonPaid} TON) is awaiting automatic TON network confirmation.`,
   }),
   shopPurchaseConfirmed: (tierLabel: string, powerAdded: number) => ({
-    title: "Upgrade Confirmed",
-    body: `Your ${tierLabel} upgrade is confirmed! +${powerAdded.toLocaleString()} mining power has been added to your account.`,
+    title: "⚡ Upgrade Activated!",
+    body: [
+      `Your ${tierLabel} mining upgrade has been successfully confirmed on TON.`,
+      "",
+      `+${powerAdded.toLocaleString()} NXP`,
+      "Your mining power has been updated.",
+      "",
+      "Mine. Earn. Grow.",
+    ].join("\n"),
+  }),
+  upgradeActivated: (tierLabel: string, nxpAdded: number) => ({
+    title: "⚡ Upgrade Activated!",
+    body: [
+      `Your ${tierLabel} mining upgrade has been successfully confirmed on TON.`,
+      "",
+      `+${nxpAdded.toLocaleString()} NXP`,
+      "Your mining power has been updated.",
+      "",
+      "Mine. Earn. Grow.",
+    ].join("\n"),
   }),
   shopPurchaseRejected: (tierLabel: string, note?: string | null) => ({
-    title: "Upgrade Payment Rejected",
-    body: `Your ${tierLabel} order could not be verified.${note ? ` Reason: ${note}` : " Please contact support with your transaction hash."}`,
+    title: "Upgrade Order Closed",
+    body: `Your ${tierLabel} order could not be fulfilled.${note ? ` Reason: ${note}` : " Please contact support with your order reference."}`,
   }),
   withdrawalPending: (amountTon: number, walletAddress: string) => ({
     title: "Withdrawal Pending Review",

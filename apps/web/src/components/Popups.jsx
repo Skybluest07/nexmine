@@ -494,7 +494,7 @@ const NOTIF_META = {
   mining: { label: "Mining", cls: "ok" },
   referral: { label: "Team", cls: "info" },
   task: { label: "Task", cls: "ok" },
-  rank: { label: "Rank", cls: "warn" },
+  rank: { label: "Tier", cls: "warn" },
   payment: { label: "Payment", cls: "warn" },
   announcement: { label: "News", cls: "info" },
   warning: { label: "Alert", cls: "err" },
@@ -714,7 +714,7 @@ export function SettingsSheet({
           />
           <ToggleRow
             label="Tasks & Achievements"
-            hint="Task verifications and rank upgrades"
+            hint="Task verifications and tier upgrades"
             checked={user?.notify_tasks !== false}
             disabled={savingPref || masterMuted}
             onChange={(on) => onUpdatePrefs?.({ notifyTasks: on })}

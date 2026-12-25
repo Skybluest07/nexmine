@@ -1,17 +1,93 @@
 import { Router } from "express";
 import { z } from "zod";
+import { SHOP } from "@novamine/shared";
+import { config } from "../config.js";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
-import { MINING, SHOP, miningPowerFromNova } from "@novamine/shared";
 import { getPlatformConfig } from "../services/configService.js";
-import { verifyTonIncomingPayment } from "../services/tonVerify.js";
-import { recordActivity, recordLedger } from "../services/ledger.js";
-import { MESSAGE_TEMPLATES, notifyUser } from "../services/notifications.js";
-import { config } from "../config.js";
+import {
+  generatePaymentReference,
+  parseCanonicalTonAddress,
+  sha256Hex,
+  tonToNanotons,
+} from "../services/tonVerify.js";
+import { runTonPaymentSyncCycle } from "../services/tonMonitor.js";
 
 export const shopRouter = Router();
 
+function serializeOrder(row: any, tierLabel?: string) {
+  const nowMs = Date.now();
+  const expiresAtMs = row.expires_at ? new Date(row.expires_at).getTime() : null;
+  const isExpired =
+    row.status === "expired" ||
+    (row.status === "pending" && !row.legacy_manual && expiresAtMs !== null && expiresAtMs < nowMs);
+  const paymentStatus =
+    row.status === "confirmed"
+      ? "confirmed"
+      : isExpired
+        ? "expired"
+        : row.legacy_manual
+          ? "legacy_pending"
+          : row.payment_status ?? "awaiting_payment";
+
+  return {
+    orderId: row.id,
+    tierId: row.tier_id,
+    tierLabel: tierLabel ?? SHOP.TIERS.find((t) => t.id === row.tier_id)?.label ?? row.tier_id,
+    novaGranted: Number(row.nova_granted ?? 0),
+    expectedAmountTon: Number(row.ton_paid ?? 0),
+    expectedAmountNanoton:
+      row.expected_amount_nano != null
+        ? String(row.expected_amount_nano)
+        : tonToNanotons(Number(row.ton_paid ?? 0)).toString(),
+    verifiedAmountTon: row.verified_amount_ton != null ? Number(row.verified_amount_ton) : null,
+    destinationAddress: row.expected_destination || config.ton.walletAddress || "",
+    paymentReference: row.payment_reference ?? null,
+    comment: row.payment_reference ?? null,
+    status: isExpired ? "expired" : row.status,
+    paymentStatus,
+    legacyManual: Boolean(row.legacy_manual),
+    chainTxHash: row.chain_tx_hash ?? null,
+    senderAddress: row.sender_address ?? null,
+    failureReason: row.failure_reason ?? null,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at ?? null,
+    submittedAt: row.submitted_at ?? null,
+    detectedAt: row.detected_at ?? null,
+    confirmedAt: row.confirmed_at ?? null,
+    serverTime: nowMs,
+  };
+}
+
+async function resolveActiveTier(tierId: string) {
+  const { data: dbTier } = await supabaseAdmin
+    .from("shop_tiers")
+    .select("*")
+    .eq("id", tierId)
+    .eq("active", true)
+    .maybeSingle();
+
+  if (dbTier) {
+    return {
+      id: String(dbTier.id),
+      label: String(dbTier.label),
+      priceTon: Number(dbTier.price_ton),
+      novaPower: Number(dbTier.nova_power),
+    };
+  }
+  const fallback = SHOP.TIERS.find((t) => t.id === tierId);
+  if (!fallback) return null;
+  return {
+    id: fallback.id,
+    label: fallback.label,
+    priceTon: Number(fallback.priceTon),
+    novaPower: Number(fallback.novaPower),
+  };
+}
+
 shopRouter.get("/", async (_req, res) => {
+  const wallet = config.ton.walletAddress ?? "";
+  const walletValid = Boolean(wallet && parseCanonicalTonAddress(wallet));
   try {
     const { data: dbTiers } = await supabaseAdmin
       .from("shop_tiers")
@@ -34,206 +110,215 @@ shopRouter.get("/", async (_req, res) => {
 
     res.json({
       tiers,
-      walletAddress: config.ton.walletAddress ?? "",
-      tonVerificationConfigured: Boolean(config.ton.walletAddress),
+      walletAddress: wallet,
+      tonVerificationConfigured: walletValid,
+      autoVerification: true,
+      orderTtlMinutes: config.ton.orderTtlMinutes,
     });
   } catch {
     res.json({
       tiers: SHOP.TIERS,
-      walletAddress: config.ton.walletAddress ?? "",
-      tonVerificationConfigured: Boolean(config.ton.walletAddress),
+      walletAddress: wallet,
+      tonVerificationConfigured: walletValid,
+      autoVerification: true,
+      orderTtlMinutes: config.ton.orderTtlMinutes,
     });
   }
 });
 
-const BuyBody = z.object({
-  tierId: z.string().min(1).max(64),
-  txHash: z.string().trim().min(10).max(4096),
+const CreateOrderBody = z.object({
+  tierId: z.string().trim().min(1).max(64),
 });
 
-shopRouter.post("/buy", requireAuth, async (req, res, next) => {
+/**
+ * Creates a server-authoritative purchase intent BEFORE opening TonConnect.
+ * Never trusts client-supplied price, userId, reward, destination, or payment status.
+ */
+shopRouter.post("/orders", requireAuth, async (req, res, next) => {
   try {
     const cfg = await getPlatformConfig();
     if (cfg.maintenance_mode) {
       return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
     }
 
-    const { tierId, txHash } = BuyBody.parse(req.body);
+    const wallet = (config.ton.walletAddress ?? "").trim();
+    if (!wallet || !parseCanonicalTonAddress(wallet)) {
+      return res.status(503).json({
+        error: "Automatic TON payments are temporarily unavailable. Please try again later.",
+      });
+    }
+
+    const { tierId } = CreateOrderBody.parse(req.body ?? {});
     const userId = (req as any).auth!.sub;
 
-    // Look up tier strictly from server DB / shared constants (never trust client price)
-    let tier: any = null;
-    const { data: dbTier } = await supabaseAdmin
-      .from("shop_tiers")
-      .select("*")
-      .eq("id", tierId)
-      .eq("active", true)
-      .maybeSingle();
-
-    if (dbTier) {
-      tier = {
-        id: dbTier.id,
-        label: dbTier.label,
-        priceTon: Number(dbTier.price_ton),
-        novaPower: Number(dbTier.nova_power),
-      };
-    } else {
-      tier = SHOP.TIERS.find((t) => t.id === tierId);
-    }
+    const tier = await resolveActiveTier(tierId);
     if (!tier) return res.status(404).json({ error: "Unknown or inactive tier" });
 
-    // Prevent replay / duplicate crediting on submitted txHash
-    const { data: existingTx } = await supabaseAdmin
-      .from("shop_purchases")
-      .select("id, status, verification_status")
-      .eq("tx_hash", txHash)
-      .maybeSingle();
-    if (existingTx) {
-      return res.status(409).json({
-        error: "This transaction has already been submitted.",
-        purchaseId: existingTx.id,
-        status: existingTx.status,
-      });
+    const expectedNano = tonToNanotons(tier.priceTon);
+    if (expectedNano <= 0n) {
+      return res.status(500).json({ error: "Tier price is misconfigured." });
     }
 
-    // Strict server-side verification via TON Center v2 API
-    const verification = await verifyTonIncomingPayment({
-      txHash,
-      expectedAmountTon: tier.priceTon,
-      expectedComment: `nexmine:${tier.id}:${userId}`,
-    });
+    const nowMs = Date.now();
+    const expiresAt = new Date(nowMs + config.ton.orderTtlMinutes * 60_000).toISOString();
 
-    // Block replay using canonical on-chain tx hash even if client sent a different string format
-    if (verification.canonicalTxHash) {
-      const { data: existingChain } = await supabaseAdmin
+    // Retry once on the astronomically rare unique-reference collision
+    let inserted: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const paymentReference = generatePaymentReference();
+      const { data, error } = await supabaseAdmin
         .from("shop_purchases")
-        .select("id, status")
-        .eq("chain_tx_hash", verification.canonicalTxHash)
-        .maybeSingle();
-      if (existingChain) {
-        return res.status(409).json({
-          error: "This on-chain payment has already been redeemed.",
-          purchaseId: existingChain.id,
-          status: existingChain.status,
-        });
-      }
-    }
-
-    const isAutoVerified = verification.status === "verified";
-    const initialStatus = verification.status === "failed" ? "rejected" : "pending";
-
-    // Always insert as "pending" (or "rejected") first, then atomically transition pending -> confirmed
-    // via RPC so duplicate concurrent calls can NEVER double-credit!
-    const { data: purchase, error } = await supabaseAdmin
-      .from("shop_purchases")
-      .insert({
-        user_id: userId,
-        tier_id: tier.id,
-        nova_granted: tier.novaPower,
-        ton_paid: tier.priceTon,
-        tx_hash: txHash,
-        chain_tx_hash: verification.canonicalTxHash ?? null,
-        status: initialStatus,
-        verification_status: verification.status,
-        sender_address: verification.senderAddress ?? null,
-        destination_address: verification.destinationAddress || null,
-        verified_amount_ton: verification.verifiedAmountTon ?? null,
-        verified_at: isAutoVerified ? new Date().toISOString() : null,
-        verification_note: verification.note,
-      })
-      .select("id, status, verification_status, verification_note")
-      .single();
-
-    if (error) {
-      if (error.code === "23505") {
-        return res.status(409).json({ error: "Duplicate transaction hash." });
-      }
-      throw error;
-    }
-
-    let finalStatus = purchase.status;
-    if (isAutoVerified) {
-      const { data: user } = await supabaseAdmin
-        .from("users")
-        .select("nova, base_mining_power, purchased_mining_power, bonus_mining_power")
-        .eq("id", userId)
+        .insert({
+          user_id: userId,
+          tier_id: tier.id,
+          nova_granted: tier.novaPower,
+          ton_paid: tier.priceTon,
+          tx_hash: null,
+          chain_tx_hash: null,
+          payment_reference: paymentReference,
+          expected_destination: wallet,
+          expected_amount_nano: expectedNano.toString(),
+          expires_at: expiresAt,
+          status: "pending",
+          payment_status: "awaiting_payment",
+          verification_status: "pending_verification",
+          verification_note: "Waiting for automatic on-chain TON payment detection.",
+          legacy_manual: false,
+        })
+        .select("*")
         .single();
-      const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
-      const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
-      const nextNovaEst = Number(user?.nova ?? 0) + Number(tier.novaPower);
-      const nextBasePower = Math.max(Number(user?.base_mining_power ?? 1000), miningPowerFromNova(nextNovaEst));
-      const nextPurchasedEst = Number(user?.purchased_mining_power ?? 0) + Number(tier.novaPower);
-      const { data: activeTiers } = await supabaseAdmin
-        .from("shop_tiers")
-        .select("id, label, nova_power, price_ton, daily_ton, month_ton")
-        .eq("active", true);
-      const tierList = (activeTiers ?? []).map((t: any) => ({
-        id: t.id,
-        label: t.label,
-        novaPower: Number(t.nova_power),
-        priceTon: Number(t.price_ton),
-        dailyTon: Number(t.daily_ton ?? 0),
-        monthTon: Number(t.month_ton ?? 0),
-      }));
-      const nextDailyHashes = MINING.hashesPerDay(
-        { basePower: nextBasePower, purchasedPower: nextPurchasedEst, bonusPower: Number(user?.bonus_mining_power ?? 0) },
-        mult,
-        swapRate,
-        tierList.length > 0 ? tierList : undefined
-      );
 
-      const { data: confirmed, error: confErr } = await supabaseAdmin.rpc("atomic_confirm_shop_purchase", {
-        p_purchase_id: purchase.id,
-        p_admin_id: null,
-        p_verification_status: "verified",
-        p_note: verification.note,
-        p_base_power: nextBasePower,
-        p_daily_rate: nextDailyHashes,
-      });
-
-      if (!confErr && confirmed && confirmed[0]) {
-        finalStatus = "confirmed";
-        await recordLedger({
-          userId,
-          asset: "NOVA",
-          amount: Number(tier.novaPower),
-          balanceAfter: Number(confirmed[0].new_nova),
-          txType: "shop_purchase",
-          referenceType: "shop_purchase",
-          referenceId: purchase.id,
-          idempotencyKey: `purchase:${purchase.id}`,
-          description: `Verified purchase: ${tier.label}`,
-        });
-        await recordActivity(userId, "buy", { label: tier.label, ton: tier.priceTon });
-        const tmpl = MESSAGE_TEMPLATES.shopPurchaseConfirmed(tier.label, Number(tier.novaPower));
-        notifyUser({
-          userId,
-          category: "payment",
-          title: tmpl.title,
-          body: tmpl.body,
-          metadata: { purchaseId: purchase.id, tierId: tier.id, status: "confirmed" },
-          dedupeKey: `purchase_confirmed:${purchase.id}`,
-        }).catch(() => {});
+      if (!error && data) {
+        inserted = data;
+        break;
       }
-    } else if (finalStatus === "pending") {
-      const tmpl = MESSAGE_TEMPLATES.shopPurchaseSubmitted(tier.label, Number(tier.priceTon));
-      notifyUser({
-        userId,
-        category: "payment",
-        title: tmpl.title,
-        body: tmpl.body,
-        metadata: { purchaseId: purchase.id, tierId: tier.id, status: "pending" },
-        dedupeKey: `purchase_pending:${purchase.id}`,
-      }).catch(() => {});
+      if (error?.code !== "23505") throw error;
     }
 
-    res.json({
-      purchaseId: purchase.id,
-      status: finalStatus,
-      verificationStatus: purchase.verification_status,
-      note: purchase.verification_note,
+    if (!inserted) {
+      return res.status(500).json({ error: "Could not allocate a unique payment order. Please retry." });
+    }
+
+    res.status(201).json({
+      order: serializeOrder(inserted, tier.label),
     });
   } catch (err) {
     next(err);
   }
+});
+
+const SubmitBocBody = z.object({
+  boc: z.string().trim().min(10).max(16_384).optional(),
+});
+
+/**
+ * Records that the customer approved the TonConnect prompt.
+ * SECURITY: Stores ONLY a SHA-256 fingerprint of the BOC as a hint.
+ * NEVER treats BOC as proof of payment and NEVER credits balances here.
+ */
+shopRouter.post("/orders/:id/submitted", requireAuth, async (req, res, next) => {
+  try {
+    const userId = (req as any).auth!.sub;
+    const orderId = String(req.params.id ?? "").trim();
+    const { boc } = SubmitBocBody.parse(req.body ?? {});
+
+    const { data: order } = await supabaseAdmin
+      .from("shop_purchases")
+      .select("*")
+      .eq("id", orderId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (!order) return res.status(404).json({ error: "Order not found" });
+    if (order.status === "confirmed") {
+      return res.json({ order: serializeOrder(order) });
+    }
+    if (order.status !== "pending") {
+      return res.status(409).json({
+        error: "This order is no longer open for payment.",
+        order: serializeOrder(order),
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    const patch: Record<string, any> = {
+      payment_status:
+        order.payment_status === "awaiting_payment" ? "waiting_confirmation" : order.payment_status,
+      submitted_at: order.submitted_at ?? nowIso,
+      updated_at: nowIso,
+    };
+    if (boc && !order.submitted_boc_hash) {
+      patch.submitted_boc_hash = sha256Hex(boc);
+    }
+
+    const { data: updated, error } = await supabaseAdmin
+      .from("shop_purchases")
+      .update(patch)
+      .eq("id", orderId)
+      .eq("user_id", userId)
+      .select("*")
+      .single();
+    if (error) throw error;
+
+    // Trigger a best-effort non-blocking check so fast confirmations appear quickly
+    runTonPaymentSyncCycle().catch(() => {});
+
+    res.json({ order: serializeOrder(updated) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Lists the authenticated customer's purchase orders & legacy purchase history. */
+shopRouter.get("/orders", requireAuth, async (req, res, next) => {
+  try {
+    const userId = (req as any).auth!.sub;
+    const { data, error } = await supabaseAdmin
+      .from("shop_purchases")
+      .select("*")
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
+      .limit(30);
+    if (error) throw error;
+
+    res.json({
+      orders: (data ?? []).map((row: any) => serializeOrder(row)),
+      serverTime: Date.now(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Polls live status for one order belonging strictly to the authenticated user. */
+shopRouter.get("/orders/:id", requireAuth, async (req, res, next) => {
+  try {
+    const userId = (req as any).auth!.sub;
+    const orderId = String(req.params.id ?? "").trim();
+
+    const { data: order, error } = await supabaseAdmin
+      .from("shop_purchases")
+      .select("*")
+      .eq("id", orderId)
+      .eq("user_id", userId)
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!order) return res.status(404).json({ error: "Order not found" });
+
+    res.json({ order: serializeOrder(order) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/** Manual transaction hash submission has been permanently retired. */
+shopRouter.post("/buy", requireAuth, async (_req, res) => {
+  const cfg = await getPlatformConfig().catch(() => ({ maintenance_mode: false, maintenance_message: "" }));
+  if (cfg.maintenance_mode) {
+    return res.status(503).json({ error: cfg.maintenance_message || "Platform under maintenance." });
+  }
+  return res.status(410).json({
+    error: "Manual transaction submission has been replaced by automatic TON order verification. Use POST /shop/orders.",
+  });
 });

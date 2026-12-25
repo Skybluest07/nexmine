@@ -10,9 +10,9 @@ function fmtNum(v, d = 0) {
   return Number(v ?? 0).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
 }
 function statusCls(s) {
-  if (["confirmed", "sent", "verified", "active"].includes(s)) return "adm-state adm-state-ok";
-  if (["pending", "pending_verification", "manual_approved"].includes(s)) return "adm-state adm-state-warn";
-  if (["rejected", "failed", "flagged"].includes(s)) return "adm-state adm-state-err";
+  if (["confirmed", "sent", "verified", "active", "healthy", "matched"].includes(s)) return "adm-state adm-state-ok";
+  if (["pending", "pending_verification", "awaiting_payment", "waiting_confirmation", "payment_detected", "verifying", "legacy_pending", "starting", "manual_approved"].includes(s)) return "adm-state adm-state-warn";
+  if (["rejected", "failed", "expired", "flagged", "degraded"].includes(s)) return "adm-state adm-state-err";
   return "adm-state";
 }
 
@@ -447,6 +447,10 @@ export function WithdrawalsSection({ toast }) {
 export function PaymentsSection({ toast }) {
   const [data, setData] = useState(null);
   const [busyId, setBusyId] = useState(null);
+  const [syncing, setSyncing] = useState(false);
+  const [recoveryTarget, setRecoveryTarget] = useState(null);
+  const [recoveryAction, setRecoveryAction] = useState("mark_rejected");
+  const [recoveryReason, setRecoveryReason] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -459,11 +463,31 @@ export function PaymentsSection({ toast }) {
 
   useEffect(() => { load(); }, [load]);
 
-  async function reverify(id) {
+  async function triggerSync() {
+    setSyncing(true);
+    try {
+      const res = await adminApi.syncTonMonitor();
+      const r = res?.result;
+      if (r?.skipped) {
+        toast(`Monitor sync skipped: ${r.reason}`, "ok");
+      } else if (r?.ok) {
+        toast(`Synced: ${r.scanned} scanned, ${r.confirmed} confirmed, ${r.rejected} rejected.`, "ok");
+      } else {
+        toast(r?.error || "TON monitor sync returned an error.", "err");
+      }
+      load();
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function recheck(id) {
     setBusyId(id);
     try {
-      const res = await adminApi.verifyPurchase(id);
-      toast(`Verification status: ${res.verification.status}`, "ok");
+      const res = await adminApi.recheckPurchase(id);
+      toast(`Order status: ${res?.purchase?.payment_status || res?.purchase?.status || "checked"}`, "ok");
       load();
     } catch (err) {
       toast(err.message, "err");
@@ -472,11 +496,20 @@ export function PaymentsSection({ toast }) {
     }
   }
 
-  async function process(id, action) {
-    setBusyId(id);
+  async function submitRecovery(e) {
+    e.preventDefault();
+    if (!recoveryTarget) return;
+    const reason = recoveryReason.trim();
+    if (reason.length < 10) {
+      toast("Provide an audit reason of at least 10 characters.", "err");
+      return;
+    }
+    setBusyId(recoveryTarget.id);
     try {
-      await adminApi.processPurchase(id, { action });
-      toast(action === "confirm" ? "Purchase confirmed and NOVA granted." : "Purchase rejected.", "ok");
+      await adminApi.recoverPurchase(recoveryTarget.id, { action: recoveryAction, reason });
+      toast(`Exceptional recovery applied (${recoveryAction}).`, "ok");
+      setRecoveryTarget(null);
+      setRecoveryReason("");
       load();
     } catch (err) {
       toast(err.message, "err");
@@ -484,74 +517,161 @@ export function PaymentsSection({ toast }) {
       setBusyId(null);
     }
   }
+
+  const h = data?.monitorHealth;
 
   return (
     <div className="adm-form-stack">
       <div className={`adm-notice ${data?.tonVerificationConfigured ? "" : "warn"}`}>
         {data?.tonVerificationConfigured
-          ? `Platform TON wallet configured: ${data.tonWalletAddress}`
-          : "TON_WALLET_ADDRESS is not configured on the API server. Incoming payments cannot be automatically verified until you set TON_WALLET_ADDRESS (and optionally TONCENTER_API_KEY) on Render."}
+          ? `Automatic TON payment monitor active for wallet: ${data.tonWalletAddress}`
+          : "TON_WALLET_ADDRESS is not configured on the API server. Automatic on-chain payment detection cannot run until TON_WALLET_ADDRESS (and optionally TONCENTER_API_KEY) are set."}
       </div>
 
-      <div className="adm-row" style={{ justifyContent: "flex-end" }}>
+      <div className="adm-grid-3">
+        <div className="adm-kpi">
+          <div className="adm-kpi-label">Monitor Status</div>
+          <div className="adm-kpi-value" style={{ fontSize: 18 }}>
+            <span className={statusCls(h?.status || "unconfigured")}>{h?.status || "—"}</span>
+          </div>
+          {h?.lastError && <div className="subtle" style={{ fontSize: 11, marginTop: 4 }}>{h.lastError}</div>}
+        </div>
+        <div className="adm-kpi">
+          <div className="adm-kpi-label">Last Successful Sync</div>
+          <div className="adm-kpi-value" style={{ fontSize: 16 }}>{fmtDate(h?.lastSuccessAt)}</div>
+          <div className="subtle" style={{ fontSize: 11, marginTop: 4 }}>
+            Cursor LT: {h?.lastCursorLt || "—"} · Failures: {h?.consecutiveFailures ?? 0}
+          </div>
+        </div>
+        <div className="adm-kpi">
+          <div className="adm-kpi-label">Orders & Processed Txs</div>
+          <div className="adm-kpi-value" style={{ fontSize: 16 }}>
+            {h?.pendingOrdersCount ?? 0} pending · {h?.processedTxCount ?? 0} txs
+          </div>
+          <div className="subtle" style={{ fontSize: 11, marginTop: 4 }}>
+            Legacy quarantined: {h?.legacyPendingCount ?? 0}
+          </div>
+        </div>
+      </div>
+
+      <div className="adm-row" style={{ justifyContent: "flex-end", gap: 8 }}>
+        <button type="button" className="adm-btn" disabled={syncing} onClick={triggerSync}>
+          {syncing ? "Syncing..." : "Sync TON Now"}
+        </button>
         <button type="button" className="adm-btn" onClick={load}><IconRefresh /> Refresh</button>
       </div>
+
+      {recoveryTarget && (
+        <form onSubmit={submitRecovery} className="adm-card" style={{ borderColor: "rgba(255, 77, 109, 0.4)" }}>
+          <div className="adm-row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+            <div>
+              <strong>Exceptional Order Recovery (Owner Audited)</strong>
+              <div className="subtle" style={{ fontSize: 12 }}>
+                Order {recoveryTarget.payment_reference || recoveryTarget.id.slice(0, 8)} · Closing only (never bypasses on-chain verification to credit rewards).
+              </div>
+            </div>
+            <button type="button" className="adm-btn adm-btn-sm" onClick={() => setRecoveryTarget(null)}>Cancel</button>
+          </div>
+          <div className="adm-row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <select
+              className="adm-input"
+              style={{ maxWidth: 190 }}
+              value={recoveryAction}
+              onChange={(e) => setRecoveryAction(e.target.value)}
+            >
+              <option value="mark_rejected">Mark Rejected / Failed</option>
+              <option value="mark_expired">Mark Expired</option>
+            </select>
+            <input
+              className="adm-input"
+              style={{ flex: 1, minWidth: 220 }}
+              placeholder="Mandatory audit reason (min 10 chars)..."
+              value={recoveryReason}
+              onChange={(e) => setRecoveryReason(e.target.value)}
+            />
+            <button type="submit" className="adm-btn adm-btn-danger" disabled={busyId === recoveryTarget.id}>
+              Apply Recovery
+            </button>
+          </div>
+        </form>
+      )}
 
       <div className="adm-table-wrap">
         <table className="adm-table">
           <thead>
             <tr>
+              <th>Order Ref</th>
               <th>Buyer</th>
               <th>Tier</th>
-              <th className="num">TON</th>
-              <th className="num">NOVA</th>
-              <th>Order Status</th>
-              <th>Chain Verification</th>
-              <th>Tx Hash</th>
+              <th className="num">TON (Exp / Ver)</th>
+              <th className="num">NXP</th>
+              <th>Status</th>
+              <th>Chain Tx & Addresses</th>
+              <th>Timestamps</th>
+              <th>Failure / Notes</th>
               <th>Actions</th>
             </tr>
           </thead>
           <tbody>
             {!data ? (
-              <tr><td colSpan={8} className="adm-empty">Loading payments...</td></tr>
+              <tr><td colSpan={10} className="adm-empty">Loading payments...</td></tr>
             ) : data.purchases.length === 0 ? (
-              <tr><td colSpan={8} className="adm-empty">No shop purchases recorded yet.</td></tr>
+              <tr><td colSpan={10} className="adm-empty">No shop purchases recorded yet.</td></tr>
             ) : (
               data.purchases.map((p) => {
                 const u = data.userMap?.[p.user_id];
+                const effStatus = p.payment_status || p.status;
                 return (
                   <tr key={p.id}>
+                    <td className="mono" style={{ fontSize: 11 }}>
+                      <div>{p.payment_reference || p.id.slice(0, 8)}</div>
+                      {p.legacy_manual && <div className="subtle" style={{ fontSize: 10 }}>legacy manual</div>}
+                    </td>
                     <td>@{u?.username || p.user_id.slice(0, 8)}</td>
                     <td className="mono">{p.tier_id}</td>
-                    <td className="num">{fmtNum(p.ton_paid, 3)}</td>
-                    <td className="num">{fmtNum(p.nova_granted, 0)}</td>
-                    <td><span className={statusCls(p.status)}>{p.status}</span></td>
-                    <td>
-                      <span className={statusCls(p.verification_status || "unconfigured")}>
-                        {p.verification_status || "unconfigured"}
-                      </span>
-                      {p.verification_note && (
-                        <div className="subtle" style={{ fontSize: 11, marginTop: 4, maxWidth: 220 }}>{p.verification_note}</div>
+                    <td className="num mono">
+                      <div>{fmtNum(p.ton_paid, 3)}</div>
+                      {p.verified_amount_ton != null && (
+                        <div className="subtle" style={{ fontSize: 10.5 }}>ver: {fmtNum(p.verified_amount_ton, 3)}</div>
                       )}
                     </td>
-                    <td className="mono muted" style={{ fontSize: 11 }}>
-                      <div>{p.chain_tx_hash ? `chain: ${p.chain_tx_hash.slice(0, 14)}...` : p.tx_hash ? `${p.tx_hash.slice(0, 14)}...` : "—"}</div>
-                      {p.sender_address && <div className="subtle" style={{ marginTop: 2 }}>from: {p.sender_address.slice(0, 12)}...</div>}
+                    <td className="num">{fmtNum(p.nova_granted, 0)}</td>
+                    <td>
+                      <span className={statusCls(effStatus)}>{effStatus}</span>
+                      <div className="subtle" style={{ fontSize: 10, marginTop: 3 }}>order: {p.status}</div>
+                    </td>
+                    <td className="mono muted" style={{ fontSize: 10.5 }}>
+                      <div>{p.chain_tx_hash ? `tx: ${p.chain_tx_hash.slice(0, 12)}...` : "—"}</div>
+                      {p.sender_address && <div className="subtle">from: {p.sender_address.slice(0, 10)}...</div>}
+                      {(p.destination_address || p.expected_destination) && (
+                        <div className="subtle">to: {(p.destination_address || p.expected_destination).slice(0, 10)}...</div>
+                      )}
+                    </td>
+                    <td className="subtle" style={{ fontSize: 10.5, whiteSpace: "nowrap" }}>
+                      <div>det: {fmtDate(p.detected_at)}</div>
+                      <div>cnf: {fmtDate(p.confirmed_at)}</div>
+                    </td>
+                    <td className="subtle" style={{ fontSize: 11, maxWidth: 200 }}>
+                      {p.failure_reason || p.verification_note || "—"}
                     </td>
                     <td>
                       <div className="adm-row" style={{ gap: 6, flexWrap: "nowrap" }}>
-                        {p.tx_hash && (
-                          <button type="button" className="adm-btn adm-btn-sm" disabled={busyId === p.id} onClick={() => reverify(p.id)}>
-                            Re-verify
-                          </button>
-                        )}
                         {p.status === "pending" && (
                           <>
-                            <button type="button" className="adm-btn adm-btn-sm adm-btn-success" disabled={busyId === p.id} onClick={() => process(p.id, "confirm")}>
-                              Confirm
+                            <button type="button" className="adm-btn adm-btn-sm" disabled={busyId === p.id} onClick={() => recheck(p.id)}>
+                              Recheck
                             </button>
-                            <button type="button" className="adm-btn adm-btn-sm adm-btn-danger" disabled={busyId === p.id} onClick={() => process(p.id, "reject")}>
-                              Reject
+                            <button
+                              type="button"
+                              className="adm-btn adm-btn-sm adm-btn-danger"
+                              disabled={busyId === p.id}
+                              onClick={() => {
+                                setRecoveryTarget(p);
+                                setRecoveryAction("mark_rejected");
+                                setRecoveryReason("");
+                              }}
+                            >
+                              Close
                             </button>
                           </>
                         )}

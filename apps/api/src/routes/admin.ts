@@ -8,7 +8,8 @@ import { requireAdmin, requireOwner, requirePermission } from "../middleware/adm
 import { rateLimit } from "../middleware/rateLimit.js";
 import { getPlatformConfig, setPlatformConfigValues } from "../services/configService.js";
 import { recordActivity, recordAdminAudit, recordLedger } from "../services/ledger.js";
-import { verifyTonIncomingPayment } from "../services/tonVerify.js";
+import { getTonMonitorHealth, runTonPaymentSyncCycle } from "../services/tonMonitor.js";
+import { inspectTonTransactionByHash, parseCanonicalTonAddress } from "../services/tonVerify.js";
 import { broadcastTelegramMessage, getBot, syncTelegramWebhook } from "../bot/index.js";
 import { updateReferralStatus } from "../cron/updateReferralStatus.js";
 import { MESSAGE_TEMPLATES, createInAppNotification, notifyUser } from "../services/notifications.js";
@@ -731,17 +732,62 @@ adminRouter.patch("/withdrawals/:id", requireAdmin, requirePermission("withdrawa
   }
 });
 
-// ── 7. TON & Payments ────────────────────────────────────────────────────────
+// ── 7. TON & Payments (Automatic On-Chain Monitoring + Audited Recovery) ─────
+adminRouter.get("/ton-monitor/status", requireAdmin, requirePermission("payments"), async (_req, res, next) => {
+  try {
+    const [health, { data: recentTx }] = await Promise.all([
+      getTonMonitorHealth(),
+      supabaseAdmin
+        .from("ton_processed_transactions")
+        .select("chain_tx_hash, order_id, status, reason, amount_nano, sender_address, destination_address, processed_at")
+        .order("processed_at", { ascending: false })
+        .limit(20),
+    ]);
+    res.json({ health, recentTransactions: recentTx ?? [] });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post("/ton-monitor/sync", requireAdmin, requirePermission("payments"), async (req: any, res, next) => {
+  try {
+    const result = await runTonPaymentSyncCycle({ ignoreBackoff: true });
+    await recordAdminAudit({
+      adminId: req.admin.sub === "env-owner" ? null : req.admin.sub,
+      adminEmail: req.admin.email,
+      action: "ton_monitor_manual_sync",
+      targetType: "ton_sync_state",
+      targetId: "primary",
+      afterState: {
+        ok: result.ok,
+        scanned: result.scanned,
+        confirmed: result.confirmed,
+        rejected: result.rejected,
+        unmatched: result.unmatched,
+      },
+      ipAddress: getClientIp(req),
+    });
+    const health = await getTonMonitorHealth();
+    res.json({ result, health });
+  } catch (err) {
+    next(err);
+  }
+});
+
 adminRouter.get("/purchases", requireAdmin, requirePermission("payments"), async (req, res, next) => {
   try {
     const { limit, offset } = parsePagination(req, 200, 500);
-    const { data, error } = await supabaseAdmin
-      .from("shop_purchases")
-      .select("*")
-      .order("created_at", { ascending: false })
-      .range(offset, offset + limit - 1);
-    if (error) throw error;
-    const ids = [...new Set((data ?? []).map((r: any) => r.user_id))];
+    const [purchasesRes, monitorHealth] = await Promise.all([
+      supabaseAdmin
+        .from("shop_purchases")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .range(offset, offset + limit - 1),
+      getTonMonitorHealth(),
+    ]);
+    if (purchasesRes.error) throw purchasesRes.error;
+    const data = purchasesRes.data ?? [];
+    const ids = [...new Set(data.map((r: any) => r.user_id))];
     const userMap: Record<string, any> = {};
     if (ids.length) {
       const { data: users } = await supabaseAdmin
@@ -751,10 +797,11 @@ adminRouter.get("/purchases", requireAdmin, requirePermission("payments"), async
       (users ?? []).forEach((u: any) => { userMap[u.id] = u; });
     }
     res.json({
-      purchases: data ?? [],
+      purchases: data,
       userMap,
       tonWalletAddress: config.ton.walletAddress ?? "",
-      tonVerificationConfigured: Boolean(config.ton.walletAddress),
+      tonVerificationConfigured: Boolean(config.ton.walletAddress && parseCanonicalTonAddress(config.ton.walletAddress)),
+      monitorHealth,
       pagination: { limit, offset },
     });
   } catch (err) {
@@ -762,152 +809,135 @@ adminRouter.get("/purchases", requireAdmin, requirePermission("payments"), async
   }
 });
 
-adminRouter.post("/purchases/:id/verify", requireAdmin, requirePermission("payments"), async (req: any, res, next) => {
+/** Runs the automatic monitor cycle and returns the latest order state (never blindly credits). */
+adminRouter.post("/purchases/:id/recheck", requireAdmin, requirePermission("payments"), async (req: any, res, next) => {
   try {
     const { id } = req.params;
     const { data: row } = await supabaseAdmin.from("shop_purchases").select("*").eq("id", id).maybeSingle();
     if (!row) return res.status(404).json({ error: "Purchase not found" });
 
-    const result = await verifyTonIncomingPayment({
-      txHash: row.tx_hash,
-      expectedAmountTon: Number(row.ton_paid),
-      expectedComment: `nexmine:${row.tier_id}:${row.user_id}`,
-    });
+    let diagnostic: any = null;
+    if (row.legacy_manual && row.tx_hash) {
+      diagnostic = await inspectTonTransactionByHash({
+        txHash: row.tx_hash,
+        expectedAmountTon: Number(row.ton_paid),
+        expectedReference: row.payment_reference ?? null,
+      });
+    } else {
+      diagnostic = await runTonPaymentSyncCycle({ ignoreBackoff: true });
+    }
 
-    await supabaseAdmin
-      .from("shop_purchases")
-      .update({
-        verification_status: result.status,
-        chain_tx_hash: result.canonicalTxHash ?? row.chain_tx_hash ?? null,
-        sender_address: result.senderAddress ?? row.sender_address,
-        destination_address: result.destinationAddress || row.destination_address,
-        verified_amount_ton: result.verifiedAmountTon ?? row.verified_amount_ton,
-        verification_note: result.note,
-        verified_at: result.status === "verified" ? new Date().toISOString() : row.verified_at,
-      })
-      .eq("id", id);
+    const { data: fresh } = await supabaseAdmin.from("shop_purchases").select("*").eq("id", id).maybeSingle();
 
     await recordAdminAudit({
       adminId: req.admin.sub === "env-owner" ? null : req.admin.sub,
       adminEmail: req.admin.email,
-      action: "payment_reverified",
+      action: "payment_recheck",
       targetType: "shop_purchase",
       targetId: id,
-      afterState: { verificationStatus: result.status, canonicalTxHash: result.canonicalTxHash ?? null },
-      note: result.note,
+      afterState: { status: fresh?.status, paymentStatus: fresh?.payment_status },
+      note: "Triggered read-only / automatic TON recheck",
       ipAddress: getClientIp(req),
     });
 
-    res.json({ verification: result });
+    res.json({ purchase: fresh ?? row, diagnostic });
   } catch (err) {
     next(err);
   }
 });
 
-const PurchaseActionBody = z.object({
-  action: z.enum(["confirm", "reject"]),
-  note: z.string().trim().max(500).optional(),
+const RecoveryActionBody = z.object({
+  action: z.enum(["mark_rejected", "mark_expired"]),
+  reason: z.string().trim().min(10, "Audit reason must be at least 10 characters").max(500),
 });
 
-adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"), async (req: any, res, next) => {
-  try {
-    const { id } = req.params;
-    const { action, note } = PurchaseActionBody.parse(req.body ?? {});
-    const adminId = req.admin.sub === "env-owner" ? null : req.admin.sub;
+/**
+ * Owner-only exceptional recovery action.
+ * Intentionally provides NO blind credit/approve bypass so all reward grants must
+ * originate from verified on-chain transactions via the automatic atomic fulfiller.
+ */
+adminRouter.post(
+  "/purchases/:id/recovery",
+  requireAdmin,
+  requireOwner,
+  requirePermission("payments"),
+  async (req: any, res, next) => {
+    try {
+      const { id } = req.params;
+      const { action, reason } = RecoveryActionBody.parse(req.body ?? {});
+      const adminId = req.admin.sub === "env-owner" ? null : req.admin.sub;
 
-    const { data: row } = await supabaseAdmin
-      .from("shop_purchases")
-      .select("*")
-      .eq("id", id)
-      .maybeSingle();
-    if (!row) return res.status(404).json({ error: "Purchase not found" });
-    if (row.status !== "pending") return res.status(409).json({ error: "Already processed" });
-
-    if (action === "confirm") {
-      const [{ data: user }, cfg] = await Promise.all([
-        supabaseAdmin
-          .from("users")
-          .select("nova, base_mining_power, purchased_mining_power, bonus_mining_power")
-          .eq("id", row.user_id)
-          .maybeSingle(),
-        getPlatformConfig(),
-      ]);
-      const nextNovaEst = Number(user?.nova ?? 0) + Number(row.nova_granted ?? 0);
-      const nextBase = Math.max(Number(user?.base_mining_power ?? 1000), miningPowerFromNova(nextNovaEst));
-      const nextPurchased = Number(user?.purchased_mining_power ?? 0) + Number(row.nova_granted ?? 0);
-      const bonusPower = Number(user?.bonus_mining_power ?? 0);
-      const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
-      const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
-      const nextDailyHashes = MINING.hashesPerDay(
-        { basePower: nextBase, purchasedPower: nextPurchased, bonusPower },
-        mult,
-        swapRate
-      );
-
-      const { data: confirmRes, error: confirmErr } = await supabaseAdmin.rpc("atomic_confirm_shop_purchase", {
-        p_purchase_id: id,
-        p_admin_id: adminId,
-        p_verification_status: row.verification_status === "verified" ? "verified" : "manual_approved",
-        p_note: note ?? null,
-        p_base_power: nextBase,
-        p_daily_rate: nextDailyHashes,
-      });
-      if (confirmErr || !confirmRes || !confirmRes[0]) {
-        return res.status(409).json({ error: confirmErr?.message ?? "Purchase already processed" });
+      const { data: row } = await supabaseAdmin.from("shop_purchases").select("*").eq("id", id).maybeSingle();
+      if (!row) return res.status(404).json({ error: "Purchase not found" });
+      if (row.status === "confirmed") {
+        return res.status(409).json({ error: "Confirmed orders cannot be modified via recovery." });
       }
-      const c = confirmRes[0];
-      await recordLedger({
-        userId: row.user_id,
-        asset: "NOVA",
-        amount: Number(row.nova_granted),
-        balanceAfter: Number(c.new_nova),
-        txType: "shop_purchase",
-        referenceType: "shop_purchase",
-        referenceId: id,
-        idempotencyKey: `purchase:${id}`,
-        description: note || `Admin confirmed purchase ${row.tier_id}`,
-        actorAdminId: adminId ?? undefined,
-      });
-      await recordActivity(row.user_id, "buy", { label: row.tier_id, ton: row.ton_paid });
-    } else {
+      if (row.status !== "pending") {
+        return res.status(409).json({ error: `Order is already closed (status=${row.status}).` });
+      }
+
+      const nextStatus = action === "mark_expired" ? "expired" : "rejected";
+      const nextPaymentStatus = action === "mark_expired" ? "expired" : "failed";
+      const nowIso = new Date().toISOString();
+
       const { data: updated, error: updErr } = await supabaseAdmin
         .from("shop_purchases")
-        .update({ status: "rejected", verification_note: note ?? row.verification_note })
+        .update({
+          status: nextStatus,
+          payment_status: nextPaymentStatus,
+          failure_reason: reason,
+          verification_note: reason,
+          processed_by: adminId,
+          updated_at: nowIso,
+        })
         .eq("id", id)
         .eq("status", "pending")
-        .select("id")
+        .select("*")
         .maybeSingle();
+
       if (updErr) throw updErr;
-      if (!updated) return res.status(409).json({ error: "Already processed" });
+      if (!updated) return res.status(409).json({ error: "Order was already processed." });
+
+      await recordAdminAudit({
+        adminId,
+        adminEmail: req.admin.email,
+        action: `purchase_recovery_${action}`,
+        targetType: "shop_purchase",
+        targetId: id,
+        beforeState: { status: row.status, paymentStatus: row.payment_status },
+        afterState: { status: nextStatus, paymentStatus: nextPaymentStatus },
+        note: reason,
+        ipAddress: getClientIp(req),
+      });
+
+      const pTmpl = MESSAGE_TEMPLATES.shopPurchaseRejected(row.tier_id, reason);
+      notifyUser({
+        userId: row.user_id,
+        category: "payment",
+        title: pTmpl.title,
+        body: pTmpl.body,
+        metadata: { purchaseId: id, action, tierId: row.tier_id },
+        dedupeKey: `purchase_recovery_${action}:${id}`,
+      }).catch(() => {});
+
+      res.json({ ok: true, purchase: updated });
+    } catch (err) {
+      next(err);
     }
-
-    await recordAdminAudit({
-      adminId,
-      adminEmail: req.admin.email,
-      action: `purchase_${action}`,
-      targetType: "shop_purchase",
-      targetId: id,
-      note,
-      ipAddress: getClientIp(req),
-    });
-
-    const pTmpl =
-      action === "confirm"
-        ? MESSAGE_TEMPLATES.shopPurchaseConfirmed(row.tier_id, Number(row.nova_granted))
-        : MESSAGE_TEMPLATES.shopPurchaseRejected(row.tier_id, note);
-    notifyUser({
-      userId: row.user_id,
-      category: "payment",
-      title: pTmpl.title,
-      body: pTmpl.body,
-      metadata: { purchaseId: id, action, tierId: row.tier_id },
-      dedupeKey: `purchase_${action}:${id}`,
-    }).catch(() => {});
-
-    res.json({ ok: true });
-  } catch (err) {
-    next(err);
   }
+);
+
+/** Legacy manual approval endpoint retired to prevent unverified credits. */
+adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"), async (_req, res) => {
+  return res.status(410).json({
+    error: "Routine manual payment confirmation has been replaced by automatic TON verification. Use /ton-monitor/sync or owner-audited /purchases/:id/recovery for closing unmatched orders.",
+  });
+});
+
+adminRouter.post("/purchases/:id/verify", requireAdmin, requirePermission("payments"), async (_req, res) => {
+  return res.status(410).json({
+    error: "Use POST /api/admin/purchases/:id/recheck or POST /api/admin/ton-monitor/sync.",
+  });
 });
 
 // ── 8. Shop Tiers & Tasks ────────────────────────────────────────────────────

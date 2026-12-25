@@ -1,8 +1,10 @@
 // NEXMINE Grammy Telegram bot (@GetNexMineBot).
 // Production: webhook mounted on Express (/telegram/webhook) with update_id deduplication.
 // Development: long polling when BOT_TOKEN is set.
-import { Bot, webhookCallback } from "grammy";
+import { Bot, InputFile, webhookCallback } from "grammy";
 import type { Express } from "express";
+import fs from "node:fs";
+import path from "node:path";
 import { config } from "../config.js";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { getPlatformConfig } from "../services/configService.js";
@@ -153,18 +155,65 @@ async function ensureTelegramUserRegistered(from: any, startParam: string | null
   }
 }
 
-async function sendWelcome(ctx: any, startParam: string | null) {
-  const cfg = await getPlatformConfig();
-  const brand = String(cfg.platform_name ?? "NEXMINE");
-  const tagline = String(cfg.tagline ?? "Mine. Earn. Grow.");
-  const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
+function findLocalAsset(filename: string): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), "apps/web/public/images", filename),
+    path.resolve(process.cwd(), "apps/web/dist/images", filename),
+    path.resolve(__dirname, "../../../web/public/images", filename),
+    path.resolve(__dirname, "../../../web/dist/images", filename),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).size > 0) return candidate;
+    } catch {
+      // Ignore inaccessible candidate path
+    }
+  }
+  return null;
+}
 
-  await ensureTelegramUserRegistered(ctx.from, startParam);
+export function resolveWelcomeAnimationSource(overrideUrl?: string, publicAppUrl?: string): string | InputFile | null {
+  const gifUrl = (overrideUrl ?? config.bot.welcomeGifUrl ?? "").trim();
+  if (/^https:\/\//i.test(gifUrl)) return gifUrl;
 
-  const welcome = MESSAGE_TEMPLATES.welcome(brand, tagline, startParam);
+  const localGif = findLocalAsset("nexmine-welcome.gif");
+  if (localGif) return new InputFile(localGif, "nexmine-welcome.gif");
+
+  const appUrl = (publicAppUrl ?? config.publicAppUrl ?? "").trim().replace(/\/$/, "");
+  if (/^https:\/\//i.test(appUrl)) return `${appUrl}/images/nexmine-welcome.gif`;
+
+  return null;
+}
+
+export function resolveWelcomePhotoSource(overrideUrl?: string): string | InputFile | null {
+  const imgUrl = (overrideUrl ?? config.bot.welcomeImageUrl ?? "").trim();
+  if (/^https:\/\//i.test(imgUrl)) return imgUrl;
+
+  const localHero = findLocalAsset("nexmine-hero.jpg");
+  if (localHero) return new InputFile(localHero, "nexmine-hero.jpg");
+
+  return null;
+}
+
+export async function deliverWelcomeMessage(
+  ctx: {
+    replyWithAnimation?: (media: any, extra: any) => Promise<any>;
+    replyWithPhoto?: (media: any, extra: any) => Promise<any>;
+    reply: (text: string, extra: any) => Promise<any>;
+  },
+  options: {
+    brand: string;
+    tagline: string;
+    botUsername: string;
+    startParam: string | null;
+    animationSource?: string | InputFile | null;
+    photoSource?: string | InputFile | null;
+  }
+): Promise<{ channel: "animation" | "photo" | "text" }> {
+  const welcome = MESSAGE_TEMPLATES.welcome(options.brand, options.tagline, options.startParam);
   const replyMarkup = {
     inline_keyboard: [
-      [buildOpenAppButton(`OPEN ${brand}`, botUsername, startParam)],
+      [buildOpenAppButton(`OPEN ${options.brand}`, options.botUsername, options.startParam)],
       [
         { text: "Balance", callback_data: "nexmine_balance" },
         { text: "Invite Link", callback_data: "nexmine_invite" },
@@ -173,20 +222,53 @@ async function sendWelcome(ctx: any, startParam: string | null) {
     ],
   };
 
-  if (config.bot.welcomeImageUrl && /^https:\/\//i.test(config.bot.welcomeImageUrl)) {
+  const animation =
+    options.animationSource !== undefined ? options.animationSource : resolveWelcomeAnimationSource();
+  if (animation && typeof ctx.replyWithAnimation === "function") {
     try {
-      await ctx.replyWithPhoto(config.bot.welcomeImageUrl, {
+      await ctx.replyWithAnimation(animation, {
         caption: welcome.body,
         parse_mode: "HTML",
         reply_markup: replyMarkup,
       });
-      return;
-    } catch {
-      // Fallback cleanly to text if welcome image URL fails or times out
+      return { channel: "animation" };
+    } catch (err: any) {
+      console.warn("[bot] welcome animation delivery failed, falling back:", err?.message ?? err);
+    }
+  }
+
+  const photo = options.photoSource !== undefined ? options.photoSource : resolveWelcomePhotoSource();
+  if (photo && typeof ctx.replyWithPhoto === "function") {
+    try {
+      await ctx.replyWithPhoto(photo, {
+        caption: welcome.body,
+        parse_mode: "HTML",
+        reply_markup: replyMarkup,
+      });
+      return { channel: "photo" };
+    } catch (err: any) {
+      console.warn("[bot] welcome photo delivery failed, falling back to text:", err?.message ?? err);
     }
   }
 
   await ctx.reply(welcome.body, { parse_mode: "HTML", reply_markup: replyMarkup });
+  return { channel: "text" };
+}
+
+async function sendWelcome(ctx: any, startParam: string | null) {
+  const cfg = await getPlatformConfig();
+  const brand = String(cfg.platform_name ?? "NEXMINE");
+  const tagline = String(cfg.tagline ?? "Mine. Earn. Grow.");
+  const botUsername = String(cfg.bot_username ?? config.bot.username ?? "GetNexMineBot");
+
+  await ensureTelegramUserRegistered(ctx.from, startParam);
+
+  await deliverWelcomeMessage(ctx, {
+    brand,
+    tagline,
+    botUsername,
+    startParam,
+  });
 }
 
 async function formatBalanceReply(tgId: number) {

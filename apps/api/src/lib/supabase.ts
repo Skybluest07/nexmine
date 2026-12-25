@@ -74,6 +74,8 @@ function createMockSupabase() {
     notifications: [],
     notification_jobs: [],
     telegram_processed_updates: [],
+    ton_processed_transactions: [],
+    ton_sync_state: [],
     ad_events: [],
     app_config: Object.entries(DEFAULT_CONFIG).map(([key, value]) => ({
       key,
@@ -128,8 +130,31 @@ function createMockSupabase() {
       if (!copy.id) copy.id = crypto.randomUUID();
       if (!copy.status) copy.status = "pending";
       if (!copy.verification_status) copy.verification_status = "pending_verification";
+      if (!copy.payment_status) copy.payment_status = copy.status === "confirmed" ? "confirmed" : "awaiting_payment";
+      if (copy.payment_reference === undefined) copy.payment_reference = null;
+      if (copy.expected_destination === undefined) copy.expected_destination = null;
+      if (copy.expected_amount_nano === undefined) copy.expected_amount_nano = null;
+      if (copy.expires_at === undefined) copy.expires_at = null;
+      if (copy.submitted_boc_hash === undefined) copy.submitted_boc_hash = null;
+      if (copy.submitted_at === undefined) copy.submitted_at = null;
+      if (copy.detected_at === undefined) copy.detected_at = null;
+      if (copy.failure_reason === undefined) copy.failure_reason = null;
+      if (copy.legacy_manual === undefined) copy.legacy_manual = false;
       if (copy.chain_tx_hash === undefined) copy.chain_tx_hash = null;
+      if (copy.chain_tx_lt === undefined) copy.chain_tx_lt = null;
+      if (copy.chain_tx_utime === undefined) copy.chain_tx_utime = null;
+      if (copy.confirmation_attempts === undefined) copy.confirmation_attempts = 0;
+      if (copy.next_check_at === undefined) copy.next_check_at = null;
+      if (copy.last_error === undefined) copy.last_error = null;
       if (!copy.created_at) copy.created_at = now;
+      if (!copy.updated_at) copy.updated_at = now;
+    } else if (table === "ton_processed_transactions") {
+      if (copy.amount_nano === undefined) copy.amount_nano = 0;
+      if (!copy.metadata) copy.metadata = {};
+      if (!copy.processed_at) copy.processed_at = now;
+    } else if (table === "ton_sync_state") {
+      if (copy.consecutive_failures === undefined) copy.consecutive_failures = 0;
+      if (!copy.updated_at) copy.updated_at = now;
     } else if (table === "referrals") {
       if (!copy.id) copy.id = crypto.randomUUID();
       if (copy.status === undefined) copy.status = "pending";
@@ -219,6 +244,8 @@ function createMockSupabase() {
   const pkFor = (table: string) => {
     if (table === "app_config" || table === "idempotency_keys") return "key";
     if (table === "telegram_processed_updates") return "update_id";
+    if (table === "ton_processed_transactions") return "chain_tx_hash";
+    if (table === "ton_sync_state") return "id";
     return "id";
   };
 
@@ -229,6 +256,14 @@ function createMockSupabase() {
       }
       if (item.chain_tx_hash && rows.some((r) => r.chain_tx_hash === item.chain_tx_hash)) {
         return "Duplicate on-chain transaction hash";
+      }
+      if (item.payment_reference && rows.some((r) => r.payment_reference === item.payment_reference)) {
+        return "Duplicate payment reference";
+      }
+    }
+    if (table === "ton_processed_transactions" && item.chain_tx_hash) {
+      if (rows.some((r) => r.chain_tx_hash === item.chain_tx_hash)) {
+        return "Duplicate processed transaction hash";
       }
     }
     if (table === "dice_rolls" && item.user_id && item.rolled_at) {
@@ -613,15 +648,97 @@ function createMockSupabase() {
         user.ton_balance = +(Number(user.ton_balance ?? 0) + Math.max(0, Number(args.p_ton_award ?? 0))).toFixed(9);
         return { data: [{ new_nova: user.nova, new_ton: user.ton_balance }], error: null };
       }
+      if (fnName === "atomic_fulfill_ton_order") {
+        const txHash = String(args.p_chain_tx_hash ?? "").trim();
+        if (txHash.length < 16) return { data: null, error: { message: "Invalid canonical chain transaction hash" } };
+        const row = getTable("shop_purchases").find((p) => p.id === args.p_order_id);
+        if (!row) return { data: null, error: { message: "Order not found" } };
+        if (row.status === "confirmed") return { data: null, error: { message: "Order already confirmed" } };
+        if (row.status !== "pending") return { data: null, error: { message: `Order is not eligible (status=${row.status})` } };
+        if (row.legacy_manual) return { data: null, error: { message: "Legacy manual purchase cannot be auto-fulfilled" } };
+        const nowIso = new Date().toISOString();
+        if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
+          row.status = "expired";
+          row.payment_status = "expired";
+          row.failure_reason = "Order expired before on-chain confirmation arrived.";
+          row.updated_at = nowIso;
+          return { data: null, error: { message: "Order expired" } };
+        }
+        if (row.expected_amount_nano != null && BigInt(String(args.p_amount_nano ?? 0)) < BigInt(String(row.expected_amount_nano))) {
+          return { data: null, error: { message: "Received amount is below required order total" } };
+        }
+        const processed = getTable("ton_processed_transactions");
+        if (processed.some((t) => t.chain_tx_hash === txHash)) {
+          return { data: null, error: { code: "23505", message: "Duplicate processed transaction hash" } };
+        }
+        const user = getTable("users").find((u) => u.id === row.user_id);
+        if (!user) return { data: null, error: { message: "Buyer account not found" } };
+
+        processed.push(withDefaults("ton_processed_transactions", {
+          chain_tx_hash: txHash,
+          lt: args.p_chain_tx_lt ?? null,
+          utime: args.p_chain_tx_utime ?? null,
+          sender_address: args.p_sender_address ?? null,
+          destination_address: args.p_destination_address ?? null,
+          amount_nano: Number(args.p_amount_nano ?? 0),
+          comment: args.p_comment ?? null,
+          order_id: row.id,
+          status: "matched",
+          reason: args.p_note ?? "Verified on-chain and credited atomically",
+          processed_at: nowIso,
+        }));
+
+        row.status = "confirmed";
+        row.payment_status = "confirmed";
+        row.verification_status = "verified";
+        row.chain_tx_hash = txHash;
+        row.chain_tx_lt = args.p_chain_tx_lt ?? null;
+        row.chain_tx_utime = args.p_chain_tx_utime ?? null;
+        row.sender_address = args.p_sender_address ?? null;
+        row.destination_address = args.p_destination_address ?? null;
+        row.verified_amount_ton = Number(args.p_verified_amount_ton ?? row.ton_paid);
+        row.verification_note = args.p_note ?? "Automatically confirmed on TON";
+        if (!row.detected_at) row.detected_at = nowIso;
+        row.verified_at = nowIso;
+        row.confirmed_at = nowIso;
+        row.failure_reason = null;
+        row.last_error = null;
+        row.updated_at = nowIso;
+
+        const granted = Number(row.nova_granted ?? 0);
+        user.nova = Number(user.nova ?? 0) + granted;
+        user.purchased_mining_power = Number(user.purchased_mining_power ?? 0) + granted;
+        if (args.p_base_power != null) {
+          user.base_mining_power = Math.max(Number(user.base_mining_power ?? 1000), Number(args.p_base_power));
+        }
+        user.mining_power = Number(user.base_mining_power ?? 1000) + Number(user.purchased_mining_power ?? 0) + Number(user.bonus_mining_power ?? 0);
+        if (args.p_daily_rate != null) user.daily_rate = Number(args.p_daily_rate);
+        return {
+          data: [{
+            user_id: row.user_id,
+            tier_id: row.tier_id,
+            payment_reference: row.payment_reference,
+            nova_granted: granted,
+            ton_paid: row.ton_paid,
+            verified_amount_ton: row.verified_amount_ton,
+            new_nova: user.nova,
+            new_mining_power: user.mining_power,
+            new_purchased_power: user.purchased_mining_power,
+          }],
+          error: null,
+        };
+      }
       if (fnName === "atomic_confirm_shop_purchase") {
         const row = getTable("shop_purchases").find((p) => p.id === args.p_purchase_id && p.status === "pending");
         if (!row) return { data: null, error: { message: "Purchase already processed or not found" } };
         const user = getTable("users").find((u) => u.id === row.user_id);
         if (!user) return { data: null, error: { message: "User not found" } };
         row.status = "confirmed";
+        row.payment_status = "confirmed";
         row.verification_status = args.p_verification_status ?? row.verification_status;
         if (args.p_note !== null && args.p_note !== undefined) row.verification_note = args.p_note;
         row.confirmed_at = new Date().toISOString();
+        row.updated_at = row.confirmed_at;
         row.processed_by = args.p_admin_id ?? null;
         const granted = Number(row.nova_granted ?? 0);
         user.nova = Number(user.nova ?? 0) + granted;

@@ -74,9 +74,11 @@ export const adminApi = {
     req(`/withdrawals/${encodeURIComponent(id)}`, { method: "PATCH", body: payload }),
 
   purchases: () => req("/purchases"),
-  verifyPurchase: (id) => req(`/purchases/${encodeURIComponent(id)}/verify`, { method: "POST" }),
-  processPurchase: (id, payload) =>
-    req(`/purchases/${encodeURIComponent(id)}`, { method: "PATCH", body: payload }),
+  tonMonitorStatus: () => req("/ton-monitor/status"),
+  syncTonMonitor: () => req("/ton-monitor/sync", { method: "POST" }),
+  recheckPurchase: (id) => req(`/purchases/${encodeURIComponent(id)}/recheck`, { method: "POST" }),
+  recoverPurchase: (id, payload) =>
+    req(`/purchases/${encodeURIComponent(id)}/recovery`, { method: "POST", body: payload }),
 
   shopTiers: () => req("/shop-tiers"),
   saveShopTiers: (tiers) => req("/shop-tiers", { method: "PUT", body: { tiers } }),

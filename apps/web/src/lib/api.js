@@ -90,8 +90,16 @@ export const api = {
     }),
 
   listShopTiers: () => request("/shop"),
-  buyShopTier: (tierId, txHash) =>
-    request("/shop/buy", { method: "POST", body: { tierId, txHash } }),
+  createShopOrder: (tierId) =>
+    request("/shop/orders", { method: "POST", body: { tierId } }),
+  submitShopOrderBoc: (orderId, boc) =>
+    request(`/shop/orders/${encodeURIComponent(orderId)}/submitted`, {
+      method: "POST",
+      body: boc ? { boc } : {},
+    }),
+  getShopOrder: (orderId) =>
+    request(`/shop/orders/${encodeURIComponent(orderId)}`),
+  listShopOrders: () => request("/shop/orders"),
 
   referrals: () => request("/referrals"),
   milestoneClaims: () => request("/referrals/milestones"),
@@ -100,7 +108,15 @@ export const api = {
   tasks: () => request("/tasks"),
   claimTask: (id) => request(`/tasks/${encodeURIComponent(id)}/claim`, { method: "POST" }),
 
-  leaderboard: () => request("/leaderboard", { auth: false }),
-  activity: () => request("/leaderboard/activity", { auth: false }),
+  stats: ({ range = "30d", category = "all", from = "", to = "", limit = 15, offset = 0 } = {}) => {
+    const qs = new URLSearchParams();
+    qs.set("range", range);
+    qs.set("category", category);
+    if (from) qs.set("from", from);
+    if (to) qs.set("to", to);
+    qs.set("limit", String(limit));
+    qs.set("offset", String(offset));
+    return request(`/me/stats?${qs.toString()}`);
+  },
   adStatus: () => request("/ads/status"),
 };

@@ -21,6 +21,7 @@ import {
   SwapModal,
   WithdrawModal,
 } from "./components/Popups.jsx";
+import { StatsTab } from "./components/StatsTab.jsx";
 
 const EMBLEM = `${import.meta.env.BASE_URL}images/nexmine-emblem.jpg`;
 
@@ -105,38 +106,55 @@ function Avatar({ name, url }) {
   return <span className="nm-avatar">{initial}</span>;
 }
 
-function describeActivity(item) {
-  const p = item?.payload || {};
-  const label = p.label || p.username || "Miner";
-  switch (item?.type) {
-    case "mine":
-    case "mine_claim":
-      return `⛏️ ${label} claimed a mining session`;
-    case "buy":
-      return `⚡ ${label} upgraded (${Number(p.ton ?? 0)} TON)`;
-    case "swap":
-      return `🔄 ${label} swapped Hashes → TON`;
-    case "invite":
-      return `👥 New miner joined: ${label}`;
-    case "slot":
-    case "spin":
-      return `🎰 ${label} won ${Number(p.reward ?? 0)} NXP on Slots`;
-    case "dice":
-      return `🎲 ${label} rolled a ${p.value ?? "?"} (+${Number(p.reward ?? 0)} NXP)`;
-    default:
-      return `✨ ${label} earned rewards`;
-  }
-}
-
 function statusPillClass(status) {
   const s = String(status || "").toLowerCase();
   if (s === "confirmed" || s === "verified" || s === "sent" || s === "active" || s === "completed" || s === "ready") {
     return "ok";
   }
-  if (s === "pending" || s === "pending_verification" || s === "manual_approved") return "warn";
-  if (s === "rejected" || s === "failed" || s === "banned" || s === "suspended") return "err";
+  if (
+    s === "pending" ||
+    s === "pending_verification" ||
+    s === "awaiting_payment" ||
+    s === "waiting_confirmation" ||
+    s === "payment_detected" ||
+    s === "verifying" ||
+    s === "legacy_pending" ||
+    s === "manual_approved"
+  ) {
+    return "warn";
+  }
+  if (s === "rejected" || s === "failed" || s === "expired" || s === "banned" || s === "suspended") return "err";
   if (s === "unconfigured" || s === "unavailable") return "pending";
   return "info";
+}
+
+const ORDER_STATUS_STEPS = [
+  { key: "waiting_confirmation", label: "Waiting for TON network confirmation" },
+  { key: "payment_detected", label: "Payment detected" },
+  { key: "verifying", label: "Verifying payment" },
+  { key: "payment_confirmed", label: "Payment confirmed" },
+  { key: "confirmed", label: "Upgrade activated" },
+];
+
+function getOrderStepIndex(paymentStatus) {
+  const s = String(paymentStatus || "").toLowerCase();
+  if (s === "confirmed") return 5;
+  if (s === "verifying") return 2;
+  if (s === "payment_detected") return 1;
+  return 0;
+}
+
+function orderStatusLabel(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "confirmed") return "Activated";
+  if (s === "verifying") return "Verifying";
+  if (s === "payment_detected") return "Detected";
+  if (s === "waiting_confirmation") return "Confirming";
+  if (s === "awaiting_payment") return "Awaiting Payment";
+  if (s === "legacy_pending") return "Under Review";
+  if (s === "expired") return "Expired";
+  if (s === "failed" || s === "rejected") return "Not Confirmed";
+  return status || "Pending";
 }
 
 function taskStatusLabel(task) {
@@ -165,14 +183,23 @@ export default function App() {
 
   const [bootState, setBootState] = useState("loading"); // loading | ready | error
   const [bootError, setBootError] = useState("");
-  const [tab, setTab] = useState("home"); // shop | rank | home | team | tasks
+  const [tab, setTab] = useState("home"); // shop | stats | home | team | tasks
   const [tasksSub, setTasksSub] = useState("games"); // games | tasks | milestones | history
   const [histSub, setHistSub] = useState("ledger"); // ledger | mining | withdrawals | purchases
 
   const [me, setMe] = useState(null);
   const [shopData, setShopData] = useState({ tiers: [], walletAddress: null });
-  const [leaderboard, setLeaderboard] = useState([]);
-  const [activity, setActivity] = useState([]);
+  const [statsData, setStatsData] = useState(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState("");
+  const [statsQuery, setStatsQuery] = useState({
+    range: "30d",
+    category: "all",
+    from: "",
+    to: "",
+    limit: 15,
+    offset: 0,
+  });
   const [referrals, setReferrals] = useState(null);
   const [milestonesClaimed, setMilestonesClaimed] = useState([]);
   const [tasks, setTasks] = useState([]);
@@ -219,8 +246,9 @@ export default function App() {
   const [rolling, setRolling] = useState(false);
   const [lastDiceWin, setLastDiceWin] = useState(null);
 
-  // Manual tx hash entry fallback in Shop
-  const [manualTxByTier, setManualTxByTier] = useState({});
+  // Active automatic TON purchase order tracker (persists across polling)
+  const [activeOrder, setActiveOrder] = useState(null);
+  const lastConfirmedOrderRef = useRef(null);
 
   const toast = useCallback((message, kind = "ok") => {
     setToastMsg({ message, kind });
@@ -233,11 +261,9 @@ export default function App() {
   }, []);
 
   const loadCore = useCallback(async () => {
-    const [meRes, shopRes, lbRes, actRes] = await Promise.all([
+    const [meRes, shopRes] = await Promise.all([
       api.me(),
       api.listShopTiers().catch(() => ({ tiers: [], walletAddress: null })),
-      api.leaderboard().catch(() => ({ top: [] })),
-      api.activity().catch(() => ({ items: [] })),
     ]);
     if (meRes?.serverTime) {
       serverOffsetRef.current = Number(meRes.serverTime) - Date.now();
@@ -245,14 +271,26 @@ export default function App() {
     lastSyncRef.current = Date.now();
     setMe(meRes);
     setShopData(shopRes);
-    setLeaderboard(lbRes?.top ?? []);
-    setActivity(actRes?.items ?? []);
     if (typeof meRes?.unreadNotifications === "number") {
       setUnreadCount(meRes.unreadNotifications);
     }
     if (meRes?.dice?.todayValue) setDiceVal(Number(meRes.dice.todayValue));
     return meRes;
   }, []);
+
+  const loadStats = useCallback(async (queryOverride) => {
+    const q = queryOverride ?? statsQuery;
+    setStatsLoading(true);
+    setStatsError("");
+    try {
+      const res = await api.stats(q);
+      setStatsData(res);
+    } catch (err) {
+      setStatsError(err?.message || "Could not load private stats.");
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [statsQuery]);
 
   const loadNotifications = useCallback(async () => {
     setNotifsLoading(true);
@@ -450,10 +488,10 @@ export default function App() {
       loadReferrals();
       if (tasksSub === "history") loadHistory();
     }
-    if (tab === "rank") {
-      api.leaderboard().then((r) => setLeaderboard(r?.top ?? [])).catch(() => {});
+    if (tab === "stats") {
+      loadStats(statsQuery);
     }
-  }, [bootState, tab, tasksSub, loadReferrals, loadTasks, loadHistory]);
+  }, [bootState, tab, tasksSub, statsQuery, loadReferrals, loadTasks, loadHistory, loadStats]);
 
   const user = me?.user;
   const cfg = me?.config ?? {};
@@ -561,7 +599,7 @@ export default function App() {
       haptic("success");
       toast(
         res.rankUp
-          ? `Rank up: ${res.rankUp.label}! Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP`
+          ? `Tier upgraded: ${res.rankUp.label}! Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP`
           : `Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP!`,
         "gold"
       );
@@ -731,11 +769,71 @@ export default function App() {
     }
   }
 
+  // Resume tracking any open automatic purchase order when opening the Shop tab
+  useEffect(() => {
+    if (!user?.id || tab !== "shop" || activeOrder) return;
+    let cancelled = false;
+    api
+      .listShopOrders()
+      .then((res) => {
+        if (cancelled) return;
+        const openOrder = (res?.orders ?? []).find(
+          (o) =>
+            o.status === "pending" &&
+            !o.legacyManual &&
+            o.paymentStatus &&
+            o.paymentStatus !== "awaiting_payment"
+        );
+        if (openOrder) setActiveOrder(openOrder);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, tab, activeOrder]);
+
+  // Auto-poll active order status while visible and non-terminal
+  useEffect(() => {
+    const orderId = activeOrder?.orderId;
+    const isTerminal =
+      !activeOrder ||
+      ["confirmed", "expired", "rejected"].includes(activeOrder.status) ||
+      ["confirmed", "expired", "failed"].includes(activeOrder.paymentStatus);
+    if (!orderId || isTerminal || pageHidden) return;
+
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.getShopOrder(orderId);
+        if (cancelled || !res?.order) return;
+        const nextOrder = res.order;
+        setActiveOrder(nextOrder);
+        if (
+          nextOrder.paymentStatus === "confirmed" &&
+          lastConfirmedOrderRef.current !== nextOrder.orderId
+        ) {
+          lastConfirmedOrderRef.current = nextOrder.orderId;
+          playSound("purchase");
+          haptic("success");
+          toast(`Upgrade activated! +${fmtNum(nextOrder.novaGranted)} NXP & Power`, "gold");
+          await loadCore();
+        }
+      } catch {
+        // transient polling error — retry next cycle quietly
+      }
+    };
+
+    const timer = setInterval(poll, 4000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeOrder?.orderId, activeOrder?.status, activeOrder?.paymentStatus, pageHidden, haptic, loadCore, toast]);
+
   async function handleBuyTier(tierItem) {
-    const dest = shopData?.walletAddress || shopData?.tonWalletAddress;
-    if (!dest || !isValidTonAddress(dest)) {
+    if (!shopData?.tonVerificationConfigured && !shopData?.walletAddress) {
       playSound("error");
-      toast("Platform TON wallet is not configured yet.", "err");
+      toast("Automatic TON payments are temporarily unavailable.", "err");
       return;
     }
     if (!connectedAddress) {
@@ -747,64 +845,42 @@ export default function App() {
       }
       return;
     }
+
     setBusyAction(`buy:${tierItem.id}`);
     try {
-      const comment = `nexmine:${tierItem.id}:${user.id}`;
-      const payload = buildTextCommentPayload(comment);
-      const nanoton = String(Math.round(Number(tierItem.priceTon) * 1e9));
+      // 1. Create a secure server-authoritative purchase intent BEFORE opening TonConnect
+      const created = await api.createShopOrder(tierItem.id);
+      const order = created?.order;
+      if (!order?.orderId || !order?.paymentReference || !isValidTonAddress(order.destinationAddress)) {
+        throw new Error("Could not create a valid payment order. Please try again.");
+      }
+
+      setActiveOrder(order);
+
+      // 2. Open TonConnect transfer carrying the unique order payment reference
+      const payload = buildTextCommentPayload(order.paymentReference);
       const tx = await tonConnectUI.sendTransaction({
         validUntil: Math.floor(Date.now() / 1000) + 600,
         messages: [
           {
-            address: dest,
-            amount: nanoton,
+            address: order.destinationAddress,
+            amount: String(order.expectedAmountNanoton),
             payload,
           },
         ],
       });
-      const res = await api.buyShopTier(tierItem.id, tx.boc);
-      playSound("purchase");
-      haptic("success");
-      toast(
-        res.status === "confirmed"
-          ? `Upgrade activated! +${fmtNum(tierItem.novaPower)} Power`
-          : "Payment submitted for verification. You can also paste your explorer tx hash below to speed up review.",
-        res.status === "confirmed" ? "gold" : "ok"
-      );
-      await loadCore();
-    } catch (err) {
-      playSound("error");
-      haptic("error");
-      toast(err?.message || "Transaction cancelled or failed.", "err");
-    } finally {
-      setBusyAction("");
-    }
-  }
 
-  async function handleManualTxSubmit(tierItem) {
-    const txHash = String(manualTxByTier[tierItem.id] || "").trim();
-    if (txHash.length < 16) {
-      playSound("error");
-      toast("Paste a valid TON transaction hash.", "err");
-      return;
-    }
-    setBusyAction(`manual:${tierItem.id}`);
-    try {
-      const res = await api.buyShopTier(tierItem.id, txHash);
-      playSound("purchase");
-      haptic("success");
-      toast(
-        res.status === "confirmed"
-          ? `Verified! +${fmtNum(tierItem.novaPower)} Power`
-          : "Submitted for verification review.",
-        res.status === "confirmed" ? "gold" : "ok"
-      );
-      setManualTxByTier((prev) => ({ ...prev, [tierItem.id]: "" }));
-      await loadCore();
+      // 3. Notify backend that the wallet prompt was approved (BOC is NOT treated as payment proof)
+      const submitted = await api.submitShopOrderBoc(order.orderId, tx?.boc);
+      if (submitted?.order) {
+        setActiveOrder(submitted.order);
+      }
+      haptic("light");
+      toast("Payment sent — waiting for automatic TON confirmation.", "ok");
     } catch (err) {
       playSound("error");
       haptic("error");
-      toast(err.message, "err");
+      toast(err?.message || "Transaction cancelled before sending.", "err");
     } finally {
       setBusyAction("");
     }
@@ -947,7 +1023,6 @@ export default function App() {
   }
 
   const pinnedAnnouncements = (me?.announcements ?? []).filter((a) => a.pinned);
-  const tickerItems = leaderboard.slice(0, 12);
 
   return (
     <div className={`nm-outer ${pageHidden ? "nm-paused" : ""}`}>
@@ -1036,7 +1111,29 @@ export default function App() {
                 </div>
               )}
 
-              {/* 270px Rotating Circular NEX Mining Core with SVG Progress Ring */}
+              {/* 1. Available Wallet Balance Summary */}
+              <div className="nm-home-wallet" aria-label="Available wallet balance">
+                <div className="nm-home-wallet-cell">
+                  <div className="nm-stat-label">Wallet TON</div>
+                  <div className="nm-home-wallet-val nm-gold">
+                    {Number(user?.ton_balance ?? 0).toFixed(4)}
+                  </div>
+                </div>
+                <div className="nm-home-wallet-cell">
+                  <div className="nm-stat-label">Wallet H</div>
+                  <div className="nm-home-wallet-val nm-green">
+                    {Number(user?.hashes ?? 0).toFixed(5)}
+                  </div>
+                </div>
+                <div className="nm-home-wallet-cell">
+                  <div className="nm-stat-label">NXP Points</div>
+                  <div className="nm-home-wallet-val">
+                    {fmtNum(user?.nova ?? 0)}
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Dominant 270px Rotating Circular NEX Mining Core */}
               <div className="nm-core-wrap">
                 <div className="nm-core-outer">
                   <div
@@ -1074,9 +1171,15 @@ export default function App() {
                       <span>{tier.label}</span>
                     </div>
                     <div className="nm-dim" style={{ fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase" }}>
-                      Wallet TON
+                      {miningTiming.active
+                        ? miningTiming.claimable
+                          ? "Ready to Claim"
+                          : "Mining Active"
+                        : "Core Standby"}
                     </div>
-                    <div className="nm-core-ton">{Number(user?.ton_balance ?? 0).toFixed(5)}</div>
+                    <div className="nm-core-ton">
+                      {miningTiming.active ? `+${miningTiming.liveHashes.toFixed(5)}` : Number(user?.ton_balance ?? 0).toFixed(5)}
+                    </div>
                     <div className="nm-core-rate">
                       +{hashesPerSession.toFixed(6)} H / {sessionHours}h
                     </div>
@@ -1096,56 +1199,7 @@ export default function App() {
                 </div>
               </div>
 
-              {/* NXP Balance + 1H / 1D / 30D Earning Rate Cards + Quick Actions */}
-              <div className="nm-card nm-card-gold">
-                <div className="nm-row" style={{ marginBottom: 10 }}>
-                  <div>
-                    <div className="nm-stat-label">NXP Balance</div>
-                    <div className="nm-mono nm-gold" style={{ fontSize: 22, fontWeight: 700 }}>
-                      {fmtNum(user?.nova ?? 0)} NXP
-                    </div>
-                  </div>
-                  <div style={{ textAlign: "right" }}>
-                    <div className="nm-stat-label">Est. Total Value</div>
-                    <div className="nm-mono nm-green" style={{ fontSize: 13.5, fontWeight: 600 }}>
-                      ≈ {estTonBalance.toFixed(4)} TON
-                    </div>
-                  </div>
-                </div>
-
-                <div className="nm-grid-3" style={{ marginBottom: 10 }}>
-                  <div className="nm-stat-box">
-                    <div className="nm-stat-label">1H Rate</div>
-                    <div className="nm-stat-val nm-green">+{tonPerHour.toFixed(5)}</div>
-                  </div>
-                  <div className="nm-stat-box">
-                    <div className="nm-stat-label">1D Rate</div>
-                    <div className="nm-stat-val nm-gold">+{tonPerDay.toFixed(4)}</div>
-                  </div>
-                  <div className="nm-stat-box">
-                    <div className="nm-stat-label">30D Est</div>
-                    <div className="nm-stat-val">+{tonPerMonth.toFixed(3)}</div>
-                  </div>
-                </div>
-
-                <div className="nm-grid-2">
-                  <button type="button" className="nm-btn nm-btn-outline-gold nm-btn-sm" onClick={() => setTab("shop")}>
-                    <Icon name="zap" size={14} /> Add Power
-                  </button>
-                  <button
-                    type="button"
-                    className="nm-btn nm-btn-sm"
-                    onClick={() => {
-                      setTab("tasks");
-                      setTasksSub("tasks");
-                    }}
-                  >
-                    <Icon name="tasks" size={14} /> Free NXP
-                  </button>
-                </div>
-              </div>
-
-              {/* HASHES MINED Card — clear distinction between Wallet, Active Session, and Claimable */}
+              {/* 3. Mining Session Status, Progress, ETA & Primary Actions */}
               <div className="nm-card nm-card-green">
                 <div className="nm-row" style={{ marginBottom: 8 }}>
                   <span className="nm-card-title" style={{ margin: 0, color: "var(--green)" }}>
@@ -1160,28 +1214,11 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="nm-balance-strip">
-                  <div className="nm-balance-tile">
-                    <div className="nm-stat-label">Available Wallet</div>
-                    <div className="nm-mono" style={{ fontSize: 14, fontWeight: 700, marginTop: 2 }}>
-                      {Number(user?.hashes ?? 0).toFixed(6)} <span className="nm-green">H</span>
-                    </div>
-                  </div>
-                  <div className={`nm-balance-tile ${miningTiming.claimable ? "ready" : ""}`}>
-                    <div className="nm-stat-label">
-                      {miningTiming.claimable ? "Claimable Now" : "Active Session"}
-                    </div>
-                    <div className={`nm-mono ${miningTiming.claimable ? "nm-gold" : "nm-green"}`} style={{ fontSize: 14, fontWeight: 700, marginTop: 2 }}>
-                      {miningTiming.active ? `+${miningTiming.liveHashes.toFixed(6)} H` : "0.000000 H"}
-                    </div>
-                  </div>
-                </div>
-
                 {miningTiming.active && (
                   <div className="nm-row nm-muted" style={{ fontSize: 11.5, marginBottom: 6 }}>
                     <span>Est. completion: {fmtShortDate(miningTiming.etaIso)}</span>
                     <span className="nm-mono">
-                      {Math.round(miningTiming.progress * 100)}% of {miningTiming.sessionTargetHashes.toFixed(5)} H
+                      {Math.round(miningTiming.progress * 100)}% · {miningTiming.sessionTargetHashes.toFixed(5)} H
                     </span>
                   </div>
                 )}
@@ -1228,58 +1265,109 @@ export default function App() {
                     <Icon name="swap" size={16} /> Swap Wallet Hashes → TON
                   </button>
                 </div>
+              </div>
 
-                <div className="nm-row" style={{ marginTop: 10, fontSize: 11.5 }}>
-                  <button
-                    type="button"
-                    style={{ border: "none", background: "none", color: "var(--gold)", padding: 0, fontWeight: 600 }}
-                    onClick={() => setShowStreak(true)}
-                  >
-                    🔥 Daily Check-In {streak?.canClaimToday ? "(Ready!)" : ""}
-                  </button>
-                  <span className="nm-dim">
-                    Base {fmtNum(powerInfo.basePower)} · Shop {fmtNum(powerInfo.purchasedPower)}
-                    {powerInfo.bonusPower > 0 ? ` · Bonus ${fmtNum(powerInfo.bonusPower)}` : ""}
-                  </span>
+              {/* 4. Mining Power Breakdown & Rates */}
+              <div className="nm-card nm-card-gold">
+                <div className="nm-row" style={{ marginBottom: 10 }}>
+                  <div>
+                    <div className="nm-stat-label">Verified Mining Power</div>
+                    <div className="nm-mono nm-gold" style={{ fontSize: 21, fontWeight: 700 }}>
+                      {fmtNum(powerInfo.total)} PWR
+                    </div>
+                  </div>
+                  <div style={{ textAlign: "right" }}>
+                    <div className="nm-stat-label">Est. Total Value</div>
+                    <div className="nm-mono nm-green" style={{ fontSize: 13.5, fontWeight: 600 }}>
+                      ≈ {estTonBalance.toFixed(4)} TON
+                    </div>
+                  </div>
+                </div>
+
+                <div className="nm-grid-3" style={{ marginBottom: 10 }}>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Base Power</div>
+                    <div className="nm-stat-val">{fmtNum(powerInfo.basePower)}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Shop Power</div>
+                    <div className="nm-stat-val nm-gold">{fmtNum(powerInfo.purchasedPower)}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">Bonus Power</div>
+                    <div className="nm-stat-val nm-green">{fmtNum(powerInfo.bonusPower)}</div>
+                  </div>
+                </div>
+
+                <div className="nm-grid-3">
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">1H Rate</div>
+                    <div className="nm-stat-val nm-green">+{tonPerHour.toFixed(5)}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">1D Rate</div>
+                    <div className="nm-stat-val nm-gold">+{tonPerDay.toFixed(4)}</div>
+                  </div>
+                  <div className="nm-stat-box">
+                    <div className="nm-stat-label">30D Est</div>
+                    <div className="nm-stat-val">+{tonPerMonth.toFixed(3)}</div>
+                  </div>
                 </div>
               </div>
 
-              {/* Scrolling Ticker (Real DB Data Only) */}
-              {tickerItems.length > 0 ? (
-                <div className="nm-ticker-wrap" aria-label="Top miners ticker">
-                  <div className="nm-ticker-track">
-                    {[...tickerItems, ...tickerItems].map((u, idx) => (
-                      <span key={`${u.rank}-${idx}`} className="nm-ticker-item">
-                        #{u.rank} <strong>{u.username}</strong> · {fmtNum(u.miningPower)} PWR
-                      </span>
-                    ))}
+              {/* 5. Daily Check-In & Personal Rewards */}
+              <div className="nm-card">
+                <div className="nm-row">
+                  <div>
+                    <div style={{ fontFamily: "var(--font-display)", fontSize: 11.5, color: "var(--gold)", letterSpacing: "0.05em" }}>
+                      🔥 DAILY CHECK-IN & REWARDS
+                    </div>
+                    <div className="nm-muted" style={{ fontSize: 12, marginTop: 2 }}>
+                      {streak?.canClaimToday
+                        ? "Today's personal check-in reward is ready to claim."
+                        : `Streak day ${Number(streak?.currentStreak ?? streak?.streak ?? 0)} · Keep mining daily.`}
+                    </div>
                   </div>
+                  <button type="button" className="nm-btn nm-btn-outline-gold nm-btn-sm" onClick={() => setShowStreak(true)}>
+                    {streak?.canClaimToday ? "Claim" : "View"}
+                  </button>
                 </div>
-              ) : (
-                <div className="nm-card" style={{ padding: "8px 12px", textAlign: "center", fontSize: 12 }}>
-                  <span className="nm-muted">Live miner ticker will populate as verified miners climb the leaderboard.</span>
-                </div>
+              </div>
+
+              {/* 6. Personal Unread Notifications Alert (Private Account Only) */}
+              {unreadCount > 0 && (
+                <button type="button" className="nm-home-notif-btn" onClick={handleOpenNotifications}>
+                  <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Icon name="bell" size={16} />
+                    <span>
+                      You have <strong className="nm-gold">{unreadCount}</strong> unread account {unreadCount === 1 ? "notification" : "notifications"}
+                    </span>
+                  </span>
+                  <span className="nm-gold nm-mono" style={{ fontSize: 11 }}>Open →</span>
+                </button>
               )}
 
-              {/* Live Activity Feed (Real DB Data Only) */}
-              <div className="nm-card">
-                <div className="nm-card-title">Live Activity Feed</div>
-                {activity.length === 0 ? (
-                  <div className="nm-muted" style={{ fontSize: 12.5 }}>
-                    No recent platform activity recorded yet. Start mining or complete a task to appear here!
-                  </div>
-                ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {activity.slice(0, 6).map((item) => (
-                      <div key={item.id} className="nm-activity-item">
-                        <span>{describeActivity(item)}</span>
-                        <span className="nm-dim nm-mono" style={{ fontSize: 10 }}>
-                          {new Date(item.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
+              {/* 7. Clean Personal Shortcuts */}
+              <div className="nm-home-shortcuts" aria-label="Quick shortcuts">
+                <button type="button" className="nm-shortcut-tile" onClick={() => setTab("stats")}>
+                  <Icon name="stats" size={18} />
+                  <span>Private Stats</span>
+                </button>
+                <button type="button" className="nm-shortcut-tile" onClick={() => setTab("shop")}>
+                  <Icon name="zap" size={18} />
+                  <span>Add Power</span>
+                </button>
+                <button
+                  type="button"
+                  className="nm-shortcut-tile"
+                  onClick={() => {
+                    setTab("tasks");
+                    setTasksSub("tasks");
+                  }}
+                >
+                  <Icon name="tasks" size={18} />
+                  <span>Tasks</span>
+                </button>
               </div>
             </>
           )}
@@ -1302,6 +1390,92 @@ export default function App() {
                 )}
               </div>
 
+              {activeOrder && (
+                <div
+                  className={`nm-order-card ${
+                    activeOrder.paymentStatus === "confirmed"
+                      ? "confirmed"
+                      : ["failed", "expired"].includes(activeOrder.paymentStatus)
+                        ? "failed"
+                        : ""
+                  }`}
+                >
+                  <div className="nm-row" style={{ alignItems: "flex-start", gap: 8 }}>
+                    <div>
+                      <div style={{ fontFamily: "var(--font-display)", fontSize: 13.5, fontWeight: 800, color: "var(--text)" }}>
+                        {activeOrder.tierLabel} · {activeOrder.expectedAmountTon} TON
+                      </div>
+                      <div style={{ marginTop: 4 }}>
+                        <span className="nm-order-ref">
+                          Ref: {activeOrder.paymentReference}
+                        </span>
+                      </div>
+                    </div>
+                    <span className={`nm-status-pill ${statusPillClass(activeOrder.paymentStatus)}`}>
+                      {orderStatusLabel(activeOrder.paymentStatus)}
+                    </span>
+                  </div>
+
+                  {!["failed", "expired"].includes(activeOrder.paymentStatus) && (
+                    <div className="nm-order-steps" aria-live="polite">
+                      {ORDER_STATUS_STEPS.map((step, idx) => {
+                        const currentIdx = getOrderStepIndex(activeOrder.paymentStatus);
+                        const isDone = idx < currentIdx || activeOrder.paymentStatus === "confirmed";
+                        const isActive = !isDone && idx === currentIdx;
+                        return (
+                          <div
+                            key={step.key}
+                            className={`nm-order-step ${isDone ? "done" : isActive ? "active" : ""}`}
+                          >
+                            <span className="nm-order-dot" />
+                            <span>{step.label}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {activeOrder.paymentStatus === "confirmed" && (
+                    <div className="nm-green" style={{ fontSize: 12, marginTop: 4 }}>
+                      +{fmtNum(activeOrder.novaGranted)} NXP added and your mining power has been updated.
+                    </div>
+                  )}
+
+                  {!["confirmed", "failed", "expired"].includes(activeOrder.paymentStatus) && (
+                    <div className="nm-muted" style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+                      You can safely close the app — we&apos;ll detect your payment automatically, activate your upgrade, and notify you on Telegram once confirmed.
+                      {activeOrder.expiresAt && (
+                        <div className="nm-dim nm-mono" style={{ fontSize: 10.5, marginTop: 4 }}>
+                          Expires in {fmtCountdown(Math.max(0, new Date(activeOrder.expiresAt).getTime() - (nowMs + serverOffsetRef.current)))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {["failed", "expired"].includes(activeOrder.paymentStatus) && (
+                    <div style={{ fontSize: 12, color: "#ff9cb0", marginTop: 8, lineHeight: 1.45 }}>
+                      {activeOrder.failureReason ||
+                        "This payment could not be confirmed automatically."}
+                      <div className="nm-dim" style={{ fontSize: 11, marginTop: 4 }}>
+                        If you already sent funds, keep reference <strong className="nm-mono">{activeOrder.paymentReference}</strong> for support.
+                      </div>
+                    </div>
+                  )}
+
+                  {["confirmed", "failed", "expired"].includes(activeOrder.paymentStatus) && (
+                    <div style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="nm-btn nm-btn-sm nm-btn-outline-gold"
+                        onClick={() => setActiveOrder(null)}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {(shopData?.tiers ?? []).length === 0 ? (
                 <div className="nm-card" style={{ textAlign: "center" }}>
                   <div className="nm-muted">No upgrade packs are currently available.</div>
@@ -1319,7 +1493,7 @@ export default function App() {
                           +{fmtNum(tierItem.novaPower)} Power & NXP
                         </div>
                       </div>
-                      <div style={{ textAlign: "right", paddingRight: tierItem.hot ? 0 : 0 }}>
+                      <div style={{ textAlign: "right" }}>
                         <div className="nm-mono nm-green" style={{ fontSize: 17, fontWeight: 700 }}>
                           {tierItem.priceTon} TON
                         </div>
@@ -1346,90 +1520,27 @@ export default function App() {
                       <Icon name="wallet" size={15} />
                       {busyAction === `buy:${tierItem.id}` ? "Confirm in Wallet..." : `Buy for ${tierItem.priceTon} TON`}
                     </button>
-
-                    <details style={{ marginTop: 8 }}>
-                      <summary className="nm-dim" style={{ fontSize: 11.5, cursor: "pointer" }}>
-                        Already paid? Submit tx hash manually
-                      </summary>
-                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                        <input
-                          className="nm-input"
-                          style={{ padding: "8px 10px", fontSize: 11.5 }}
-                          placeholder="TON tx hash"
-                          value={manualTxByTier[tierItem.id] || ""}
-                          onChange={(e) =>
-                            setManualTxByTier((prev) => ({ ...prev, [tierItem.id]: e.target.value }))
-                          }
-                        />
-                        <button
-                          type="button"
-                          className="nm-btn nm-btn-sm nm-btn-outline-gold"
-                          disabled={busyAction === `manual:${tierItem.id}`}
-                          onClick={() => handleManualTxSubmit(tierItem)}
-                        >
-                          Verify
-                        </button>
-                      </div>
-                    </details>
                   </div>
                 ))
               )}
             </>
           )}
 
-          {/* ══════════════════ TAB: RANK ════════════════════════════════ */}
-          {tab === "rank" && (
-            <>
-              <div className="nm-card nm-card-gold">
-                <div className="nm-card-title" style={{ marginBottom: 4 }}>Global Mining Leaderboard</div>
-                <div className="nm-muted" style={{ fontSize: 12.5 }}>
-                  Top 50 active miners ranked by total verified mining power.
-                </div>
-              </div>
-
-              {leaderboard.length === 0 ? (
-                <div className="nm-card" style={{ textAlign: "center" }}>
-                  <div className="nm-muted">No active miners ranked yet. Start mining to take #1!</div>
-                </div>
-              ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {leaderboard.map((row) => {
-                    const isMe = row.id && user?.id
-                      ? row.id === user.id
-                      : Boolean(user?.username && row.username === user.username);
-                    return (
-                      <div key={row.id || `${row.rank}-${row.username}`} className={`nm-list-item ${isMe ? "me" : ""}`}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                          <span
-                            className="nm-mono"
-                            style={{
-                              width: 26,
-                              textAlign: "center",
-                              fontWeight: 700,
-                              color: row.rank === 1 ? "var(--gold)" : row.rank <= 3 ? "var(--green)" : "var(--text-muted)",
-                            }}
-                          >
-                            {row.rank === 1 ? "👑" : row.rank === 2 ? "🥈" : row.rank === 3 ? "🥉" : `#${row.rank}`}
-                          </span>
-                          <Avatar name={row.username} url={row.photoUrl} />
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {row.username} {isMe ? <span className="nm-gold">(You)</span> : null}
-                            </div>
-                            <div className="nm-mono nm-dim" style={{ fontSize: 11 }}>
-                              {Number(row.dailyRate ?? 0).toFixed(5)} H/day
-                            </div>
-                          </div>
-                        </div>
-                        <div className="nm-mono nm-gold" style={{ fontSize: 13, fontWeight: 700, flexShrink: 0 }}>
-                          {fmtNum(row.miningPower)}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </>
+          {/* ══════════════════ TAB: STATS (PRIVATE) ═════════════════════ */}
+          {tab === "stats" && (
+            <StatsTab
+              data={statsData}
+              loading={statsLoading}
+              error={statsError}
+              query={statsQuery}
+              onQueryChange={(patch) => setStatsQuery((prev) => ({ ...prev, ...patch }))}
+              onRetry={() => loadStats(statsQuery)}
+              onGoHome={() => setTab("home")}
+              liveProgress={miningTiming.progress}
+              liveRemainingMs={miningTiming.remainingMs}
+              liveActive={miningTiming.active}
+              liveClaimable={miningTiming.claimable}
+            />
           )}
 
           {/* ══════════════════ TAB: TEAM ════════════════════════════════ */}
@@ -1889,17 +2000,23 @@ export default function App() {
                       (historyData.purchases.length === 0 ? (
                         <div className="nm-card nm-muted" style={{ textAlign: "center" }}>No shop orders yet.</div>
                       ) : (
-                        historyData.purchases.map((p) => (
-                          <div key={p.id} className="nm-list-item">
-                            <div>
-                              <div style={{ fontWeight: 700, fontSize: 13 }}>{p.tier_id}</div>
-                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>
-                                {p.ton_paid} TON · {fmtShortDate(p.created_at)}
+                        historyData.purchases.map((p) => {
+                          const effStatus = p.payment_status || p.status;
+                          return (
+                            <div key={p.id} className="nm-list-item">
+                              <div>
+                                <div style={{ fontWeight: 700, fontSize: 13 }}>{p.tier_id}</div>
+                                <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>
+                                  {p.ton_paid} TON · {fmtShortDate(p.created_at)}
+                                  {p.payment_reference ? ` · ${p.payment_reference}` : p.legacy_manual ? " · Legacy" : ""}
+                                </div>
                               </div>
+                              <span className={`nm-status-pill ${statusPillClass(effStatus)}`}>
+                                {orderStatusLabel(effStatus)}
+                              </span>
                             </div>
-                            <span className={`nm-status-pill ${statusPillClass(p.status)}`}>{p.status}</span>
-                          </div>
-                        ))
+                          );
+                        })
                       ))}
                   </div>
                 </>
@@ -1915,9 +2032,14 @@ export default function App() {
               <Icon name="shop" size={19} />
               <span>Shop</span>
             </button>
-            <button type="button" className={`nm-nav-item ${tab === "rank" ? "active" : ""}`} onClick={() => setTab("rank")}>
-              <Icon name="rank" size={19} />
-              <span>Rank</span>
+            <button
+              type="button"
+              className={`nm-nav-item ${tab === "stats" ? "active" : ""}`}
+              aria-current={tab === "stats" ? "page" : undefined}
+              onClick={() => setTab("stats")}
+            >
+              <Icon name="stats" size={19} />
+              <span>Stats</span>
             </button>
             <button type="button" className={`nm-nav-center ${tab === "home" ? "active" : ""}`} onClick={() => setTab("home")}>
               <span className="nm-nav-orb">NEX</span>

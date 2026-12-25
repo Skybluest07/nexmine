@@ -114,7 +114,8 @@ export const config = {
     username: optional("BOT_USERNAME", "GetNexMineBot"),
     publicUrl: optional("PUBLIC_API_URL", "http://localhost:3000"),
     webhookSecret: optional("TELEGRAM_WEBHOOK_SECRET"),
-    welcomeImageUrl: optional("BOT_WELCOME_IMAGE_URL"),
+    welcomeGifUrl: optional("BOT_WELCOME_GIF_URL").trim(),
+    welcomeImageUrl: optional("BOT_WELCOME_IMAGE_URL").trim(),
   },
 
   supabase: {
@@ -137,6 +138,12 @@ export const config = {
     walletAddress: optional("TON_WALLET_ADDRESS").trim(),
     toncenterApiUrl: optional("TONCENTER_API_URL", "https://toncenter.com/api/v2").trim(),
     toncenterApiKey: optional("TONCENTER_API_KEY").trim(),
+    monitorEnabled: process.env.TON_MONITOR_ENABLED !== "false",
+    monitorIntervalMs: Math.max(5_000, Number(process.env.TON_MONITOR_INTERVAL_MS ?? 15_000)),
+    orderTtlMinutes: Math.min(120, Math.max(5, Number(process.env.TON_ORDER_TTL_MINUTES ?? 30))),
+    minFinalitySec: Math.max(0, Number(process.env.TON_MIN_FINALITY_SEC ?? 0)),
+    maxPagesPerSync: Math.min(10, Math.max(1, Number(process.env.TON_MAX_PAGES_PER_SYNC ?? 4))),
+    allowOverpayment: process.env.TON_ALLOW_OVERPAYMENT !== "false",
   },
 
   jwtExpiresInSec: Number(process.env.JWT_EXPIRES_IN ?? 60 * 60 * 24 * 7),

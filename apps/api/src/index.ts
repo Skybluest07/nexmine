@@ -27,6 +27,7 @@ import { attachTelegramWebhook, startBot, getBot, getBotDiagnostics } from "./bo
 import { isUsingMockDb, verifyDatabaseAccess, type DbAccessCheck } from "./lib/supabase.js";
 import { getPlatformConfig } from "./services/configService.js";
 import { updateReferralStatus } from "./cron/updateReferralStatus.js";
+import { startTonPaymentMonitor } from "./services/tonMonitor.js";
 
 let lastDbAccessCheck: DbAccessCheck = {
   ok: isUsingMockDb,
@@ -93,6 +94,11 @@ app.get("/health", (_req, res) =>
     webhookConfigured: Boolean(config.isProd && config.bot.token && /^https:\/\//i.test(config.bot.publicUrl)),
     webhook: getBotDiagnostics(),
     tonVerify: config.ton.walletAddress ? "configured" : "unconfigured",
+    tonMonitor: !config.ton.walletAddress
+      ? "unconfigured"
+      : config.ton.monitorEnabled
+        ? "enabled"
+        : "disabled",
     ts: Date.now(),
   })
 );
@@ -201,6 +207,9 @@ async function initStartupDiagnostics() {
     );
   }
   scheduleDailyCron();
+  if (config.nodeEnv !== "test") {
+    startTonPaymentMonitor();
+  }
 }
 
 initStartupDiagnostics().catch((err) => {
