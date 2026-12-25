@@ -2,6 +2,7 @@ import { MINING } from "@novamine/shared";
 import { supabaseAdmin } from "../lib/supabase.js";
 import { getPlatformConfig } from "./configService.js";
 import { recordActivity, recordLedger } from "./ledger.js";
+import { MESSAGE_TEMPLATES, notifyUser } from "./notifications.js";
 
 export interface TelegramProfile {
   id: number;
@@ -103,7 +104,7 @@ export async function registerOrSyncTelegramUser(
       purchased_mining_power: 0,
       bonus_mining_power: 0,
       mining_power: 1000,
-      daily_rate: MINING.baseHashesPerSession(1000, Number(cfg.mining_base_rate_multiplier ?? 1)),
+      daily_rate: MINING.hashesPerDay(1000, Number(cfg.mining_base_rate_multiplier ?? 1), Number(cfg.swap_hash_to_ton_rate ?? 11.5054)),
       gift_claimed: false,
       status: "active",
     })
@@ -199,6 +200,16 @@ export async function registerOrSyncTelegramUser(
         }
       }
       await recordActivity(referrerId, "invite", { label: tg.username ?? tg.first_name ?? "New miner" });
+      const friendLabel = tg.username ? `@${tg.username}` : tg.first_name || "A new miner";
+      const tmpl = MESSAGE_TEMPLATES.referralBonus(friendLabel, referralTon, referralNova);
+      notifyUser({
+        userId: referrerId,
+        category: "referral",
+        title: tmpl.title,
+        body: tmpl.body,
+        metadata: { referredUserId: userId, tonBonus: referralTon, novaBonus: referralNova },
+        dedupeKey: `ref_bonus:${referrerId}:${userId}`,
+      }).catch(() => {});
     }
   }
 

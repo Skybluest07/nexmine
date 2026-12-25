@@ -489,3 +489,259 @@ export function WithdrawModal({
     </div>
   );
 }
+
+const NOTIF_META = {
+  mining: { label: "Mining", cls: "ok" },
+  referral: { label: "Team", cls: "info" },
+  task: { label: "Task", cls: "ok" },
+  rank: { label: "Rank", cls: "warn" },
+  payment: { label: "Payment", cls: "warn" },
+  announcement: { label: "News", cls: "info" },
+  warning: { label: "Alert", cls: "err" },
+  system: { label: "System", cls: "pending" },
+};
+
+function fmtNotifTime(iso) {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+  } catch {
+    return "";
+  }
+}
+
+export function NotificationsSheet({
+  items = [],
+  unreadCount = 0,
+  loading = false,
+  onMarkRead,
+  onMarkAllRead,
+  onOpenSettings,
+  onClose,
+}) {
+  return (
+    <div className="nm-backdrop" onClick={onClose}>
+      <div className="nm-sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="nm-sheet-handle" />
+        <div className="nm-row" style={{ marginBottom: 12 }}>
+          <div>
+            <div className="nm-card-title" style={{ marginBottom: 2 }}>
+              Notifications {unreadCount > 0 ? `(${unreadCount})` : ""}
+            </div>
+            <div className="nm-muted" style={{ fontSize: 12 }}>
+              Mining updates, rewards, referrals, and payout alerts.
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 6 }}>
+            {onOpenSettings && (
+              <button
+                type="button"
+                className="nm-icon-btn"
+                aria-label="Notification settings"
+                onClick={onOpenSettings}
+              >
+                <Icon name="settings" size={15} />
+              </button>
+            )}
+            <button type="button" className="nm-icon-btn" onClick={onClose} aria-label="Close notifications">
+              <Icon name="close" size={16} />
+            </button>
+          </div>
+        </div>
+
+        {unreadCount > 0 && (
+          <div style={{ marginBottom: 10 }}>
+            <button type="button" className="nm-btn nm-btn-outline-gold nm-btn-sm nm-btn-full" onClick={onMarkAllRead}>
+              <Icon name="check" size={13} /> Mark All as Read
+            </button>
+          </div>
+        )}
+
+        {loading ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="nm-skeleton" style={{ height: 64 }} />
+            <div className="nm-skeleton" style={{ height: 64 }} />
+            <div className="nm-skeleton" style={{ height: 64 }} />
+          </div>
+        ) : items.length === 0 ? (
+          <div className="nm-card" style={{ textAlign: "center", padding: 24 }}>
+            <div className="nm-muted" style={{ fontSize: 13 }}>
+              You’re all caught up! New alerts will appear here.
+            </div>
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {items.map((n) => {
+              const meta = NOTIF_META[n.category] ?? NOTIF_META.system;
+              const isUnread = !n.read_at;
+              return (
+                <button
+                  key={n.id}
+                  type="button"
+                  className={`nm-notif-row ${isUnread ? "unread" : ""}`}
+                  onClick={() => isUnread && onMarkRead?.(n.id)}
+                >
+                  <div className="nm-row" style={{ marginBottom: 4 }}>
+                    <span className={`nm-status-pill ${meta.cls}`}>{meta.label}</span>
+                    <span className="nm-dim nm-mono" style={{ fontSize: 10 }}>
+                      {isUnread ? "● " : ""}
+                      {fmtNotifTime(n.created_at)}
+                    </span>
+                  </div>
+                  <div style={{ fontWeight: 700, fontSize: 13.5, color: "var(--text)", textAlign: "left" }}>
+                    {n.title}
+                  </div>
+                  <div className="nm-muted" style={{ fontSize: 12.2, textAlign: "left", marginTop: 2 }}>
+                    {n.body}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ToggleRow({ label, hint, checked, disabled = false, onChange }) {
+  return (
+    <div className="nm-toggle-row">
+      <div style={{ minWidth: 0 }}>
+        <div style={{ fontWeight: 700, fontSize: 13.5 }}>{label}</div>
+        {hint && <div className="nm-muted" style={{ fontSize: 11.5 }}>{hint}</div>}
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        className={`nm-switch ${checked ? "on" : ""}`}
+        onClick={() => onChange?.(!checked)}
+      >
+        <span className="nm-switch-knob" />
+      </button>
+    </div>
+  );
+}
+
+export function SettingsSheet({
+  user,
+  soundEnabled = false,
+  hapticsEnabled = true,
+  savingPref = false,
+  onToggleSound,
+  onTestSound,
+  onToggleHaptics,
+  onUpdatePrefs,
+  onClose,
+}) {
+  const masterMuted = Boolean(user?.notifications_muted);
+
+  return (
+    <div className="nm-backdrop" onClick={onClose}>
+      <div className="nm-sheet" onClick={(e) => e.stopPropagation()}>
+        <div className="nm-sheet-handle" />
+        <div className="nm-row" style={{ marginBottom: 12 }}>
+          <div>
+            <div className="nm-card-title" style={{ marginBottom: 2 }}>Settings & Preferences</div>
+            <div className="nm-muted" style={{ fontSize: 12 }}>
+              Control sound, vibration, and alert categories.
+            </div>
+          </div>
+          <button type="button" className="nm-icon-btn" onClick={onClose} aria-label="Close settings">
+            <Icon name="close" size={16} />
+          </button>
+        </div>
+
+        <div className="nm-card" style={{ marginBottom: 10 }}>
+          <div className="nm-card-title" style={{ marginBottom: 8 }}>Audio & Feedback</div>
+          <ToggleRow
+            label="Sound Effects"
+            hint="Optional subtle sounds (off by default)"
+            checked={soundEnabled}
+            onChange={onToggleSound}
+          />
+          <ToggleRow
+            label="Vibration / Haptics"
+            hint="Tactile feedback on taps and rewards"
+            checked={hapticsEnabled}
+            onChange={onToggleHaptics}
+          />
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button
+              type="button"
+              className="nm-btn nm-btn-outline-gold nm-btn-sm"
+              style={{ flex: 1 }}
+              onClick={onTestSound}
+            >
+              <Icon name="volume" size={13} /> Test Sound
+            </button>
+            <button
+              type="button"
+              className="nm-btn nm-btn-sm"
+              style={{ flex: 1 }}
+              onClick={() => onToggleSound?.(false)}
+              disabled={!soundEnabled}
+            >
+              <Icon name="volumeOff" size={13} /> Mute Now
+            </button>
+          </div>
+        </div>
+
+        <div className="nm-card" style={{ marginBottom: 10 }}>
+          <div className="nm-card-title" style={{ marginBottom: 8 }}>Telegram & Alert Categories</div>
+          <ToggleRow
+            label="All Alerts"
+            hint={masterMuted ? "Muted — only critical account alerts send" : "Receive Telegram & app updates"}
+            checked={!masterMuted}
+            disabled={savingPref}
+            onChange={(on) => onUpdatePrefs?.({ notificationsMuted: !on })}
+          />
+          <ToggleRow
+            label="Mining Session Ready"
+            hint="Notify when a session completes"
+            checked={user?.notify_mining_ready !== false}
+            disabled={savingPref || masterMuted}
+            onChange={(on) => onUpdatePrefs?.({ notifyMiningReady: on })}
+          />
+          <ToggleRow
+            label="Referrals & Milestones"
+            hint="New friend signups and milestone unlocks"
+            checked={user?.notify_referrals !== false}
+            disabled={savingPref || masterMuted}
+            onChange={(on) => onUpdatePrefs?.({ notifyReferrals: on })}
+          />
+          <ToggleRow
+            label="Tasks & Achievements"
+            hint="Task verifications and rank upgrades"
+            checked={user?.notify_tasks !== false}
+            disabled={savingPref || masterMuted}
+            onChange={(on) => onUpdatePrefs?.({ notifyTasks: on })}
+          />
+          <ToggleRow
+            label="Payments & Withdrawals"
+            hint="Shop confirmations and payout statuses"
+            checked={user?.notify_payments !== false}
+            disabled={savingPref || masterMuted}
+            onChange={(on) => onUpdatePrefs?.({ notifyPayments: on })}
+          />
+          <ToggleRow
+            label="Announcements"
+            hint="Platform news and important updates"
+            checked={user?.notify_announcements !== false}
+            disabled={savingPref || masterMuted}
+            onChange={(on) => onUpdatePrefs?.({ notifyAnnouncements: on })}
+          />
+        </div>
+
+        <div className="nm-card" style={{ padding: 11 }}>
+          <div className="nm-row" style={{ fontSize: 12 }}>
+            <span className="nm-muted">Account ID</span>
+            <span className="nm-mono nm-gold">TG #{user?.telegram_id ?? "—"}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

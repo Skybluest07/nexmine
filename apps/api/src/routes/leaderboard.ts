@@ -15,6 +15,7 @@ leaderboardRouter.get("/", async (_req, res, next) => {
     let rows: any[] = [];
     if (!viewRes.error && Array.isArray(viewRes.data)) {
       rows = viewRes.data.map((u: any, i: number) => ({
+        id: u.id,
         rank: i + 1,
         username: u.display_name ?? "Miner",
         photoUrl: u.photo_url ?? null,
@@ -30,6 +31,7 @@ leaderboardRouter.get("/", async (_req, res, next) => {
         .limit(50);
       if (error) throw error;
       rows = (data ?? []).map((u: any, i: number) => ({
+        id: u.id,
         rank: i + 1,
         username: u.username ?? u.first_name ?? "Miner",
         photoUrl: u.photo_url ?? null,

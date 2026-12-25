@@ -1109,4 +1109,290 @@ describe("NEXMINE API & Owner Console integration tests", () => {
     const revokedRes = await req("/api/admin/overview", { token: modJwt });
     assert.equal(revokedRes.status, 401);
   });
+
+  it("validates authoritative mining math across durations, power components, rounding, and progress boundaries", async () => {
+    const { MINING } = await import("@novamine/shared");
+
+    const m24 = MINING.calculateMiningMetrics({
+      basePower: 10_000,
+      purchasedPower: 50_000,
+      bonusPower: 5_000,
+      multiplier: 1,
+      swapRate: 11.5054,
+      sessionHours: 24,
+    });
+    const m12 = MINING.calculateMiningMetrics({
+      basePower: 10_000,
+      purchasedPower: 50_000,
+      bonusPower: 5_000,
+      multiplier: 1,
+      swapRate: 11.5054,
+      sessionHours: 12,
+    });
+    const m8 = MINING.calculateMiningMetrics({
+      basePower: 10_000,
+      purchasedPower: 50_000,
+      bonusPower: 5_000,
+      multiplier: 1,
+      swapRate: 11.5054,
+      sessionHours: 8,
+    });
+
+    // No double counting
+    assert.equal(m24.power.totalPower, 65_000);
+    assert.equal(m24.hashesPerDay, m12.hashesPerDay);
+    assert.equal(m24.hashesPerDay, m8.hashesPerDay);
+
+    // Session hashes scale cleanly with session duration
+    assert.ok(Math.abs(m24.hashesPerSession - m24.hashesPerDay) < 1e-8);
+    assert.ok(Math.abs(m12.hashesPerSession - m24.hashesPerDay / 2) < 1e-7);
+    assert.ok(Math.abs(m8.hashesPerSession - m24.hashesPerDay / 3) < 1e-7);
+
+    // Progress boundary checks
+    const t0 = Date.parse("2026-01-01T00:00:00.000Z");
+    const t1 = Date.parse("2026-01-01T12:00:00.000Z");
+    const before = MINING.computeSessionProgress({ startedAt: t0, claimReadyAt: t1, targetHashes: 1.5, nowMs: t0 - 5000 });
+    assert.equal(before.progress, 0);
+    assert.equal(before.accruedHashes, 0);
+    assert.equal(before.claimable, false);
+
+    const mid = MINING.computeSessionProgress({ startedAt: t0, claimReadyAt: t1, targetHashes: 1.5, nowMs: (t0 + t1) / 2 });
+    assert.ok(Math.abs(mid.progress - 0.5) < 1e-9);
+    assert.ok(Math.abs(mid.accruedHashes - 0.75) < 1e-8);
+    assert.equal(mid.claimable, false);
+
+    const after = MINING.computeSessionProgress({ startedAt: t0, claimReadyAt: t1, targetHashes: 1.5, nowMs: t1 + 99_999 });
+    assert.equal(after.progress, 1);
+    assert.equal(after.accruedHashes, 1.5);
+    assert.equal(after.claimable, true);
+    assert.equal(after.remainingMs, 0);
+  });
+
+  it("exposes serverTime, miningMetrics, session snapshots, webhook diagnostics, and leaderboard IDs", async () => {
+    const health = await req("/health");
+    assert.equal(health.status, 200);
+    assert.equal(typeof health.body.webhook, "object");
+    assert.equal(typeof health.body.webhook.webhookMounted, "boolean");
+
+    const meRes = await req("/me", { token: userToken });
+    assert.equal(meRes.status, 200);
+    assert.equal(typeof meRes.body.serverTime, "number");
+    assert.equal(typeof meRes.body.unreadNotifications, "number");
+    assert.ok(meRes.body.miningMetrics);
+    assert.equal(typeof meRes.body.miningMetrics.hashesPerDay, "number");
+    assert.equal(typeof meRes.body.miningMetrics.hashesPerSession, "number");
+    assert.ok(meRes.body.mining);
+    assert.equal(typeof meRes.body.mining.estimatedHashes, "number");
+
+    const lb = await req("/leaderboard");
+    assert.equal(lb.status, 200);
+    assert.ok(lb.body.top.length > 0);
+    assert.equal(typeof lb.body.top[0].id, "string");
+  });
+
+  it("supports CSPRNG slot outcome injection, GET /games/history, and activity spin handling", async () => {
+    const { SLOTS } = await import("@novamine/shared");
+    const fs = await import("node:fs");
+    const deterministic = SLOTS.rollOutcome(() => 0);
+    assert.ok(Array.isArray(deterministic.reels) && deterministic.reels.length === 3);
+    assert.equal(typeof deterministic.reward, "number");
+
+    const hist = await req("/games/history", { token: userToken });
+    assert.equal(hist.status, 200);
+    assert.ok(Array.isArray(hist.body.history));
+    assert.ok(hist.body.history.some((i) => i.game === "dice"));
+
+    const appSrc = fs.readFileSync(path.resolve(__dirname, "../../web/src/App.jsx"), "utf8");
+    assert.ok(appSrc.includes('case "spin":'), "App.jsx describeActivity must handle 'spin' events from games.ts");
+  });
+
+  it("blocks unverified Telegram-membership task claims with pending_verification status", async () => {
+    const created = await req("/api/admin/tasks", {
+      method: "POST",
+      token: adminToken,
+      body: {
+        id: "test_verify_tg_chan",
+        label: "Join Official Channel",
+        description: "Requires Telegram membership verification",
+        reward: 500,
+        action: "Verify",
+        url: "https://t.me/GetNexMineBot",
+        category: "community",
+        verify_chat_id: "@GetNexMineChannel",
+        active: true,
+      },
+    });
+    assert.equal(created.status, 200);
+
+    const list = await req("/tasks", { token: userToken });
+    assert.equal(list.status, 200);
+    const tgTask = list.body.tasks.find((t) => t.id === "test_verify_tg_chan");
+    assert.ok(tgTask);
+    assert.equal(tgTask.requiresVerification, true);
+    assert.equal(tgTask.status, "pending_verification");
+    assert.ok(tgTask.statusReason);
+
+    const claimTry = await req("/tasks/test_verify_tg_chan/claim", {
+      method: "POST",
+      token: userToken,
+    });
+    assert.ok([400, 503].includes(claimTry.status), `expected unverified claim rejection, got ${claimTry.status}`);
+  });
+
+  it("supports notification center CRUD, granular preferences, and safe error-only bot templates", async () => {
+    const prefsPatch = await req("/me/preferences", {
+      method: "PATCH",
+      token: userToken,
+      body: {
+        notificationsMuted: false,
+        notifyMiningReady: false,
+        notifyReferrals: true,
+        notifyTasks: true,
+        notifyPayments: true,
+        notifyAnnouncements: false,
+      },
+    });
+    assert.equal(prefsPatch.status, 200);
+    assert.equal(prefsPatch.body.preferences.notifyMiningReady, false);
+    assert.equal(prefsPatch.body.preferences.notifyAnnouncements, false);
+
+    // Wait briefly for any async announcement in-app inserts
+    await new Promise((r) => setTimeout(r, 120));
+
+    const notifs = await req("/notifications", { token: userToken });
+    assert.equal(notifs.status, 200);
+    assert.ok(Array.isArray(notifs.body.notifications));
+    assert.ok(notifs.body.notifications.length >= 1, "expected at least one in-app notification created");
+
+    const unreadRes = await req("/notifications/unread-count", { token: userToken });
+    assert.equal(unreadRes.status, 200);
+    assert.equal(typeof unreadRes.body.unreadCount, "number");
+
+    const firstUnread = notifs.body.notifications.find((n) => !n.read_at);
+    if (firstUnread) {
+      const markOne = await req(`/notifications/${firstUnread.id}/read`, {
+        method: "POST",
+        token: userToken,
+      });
+      assert.equal(markOne.status, 200);
+    }
+
+    const markAll = await req("/notifications/read-all", {
+      method: "POST",
+      token: userToken,
+    });
+    assert.equal(markAll.status, 200);
+
+    const unreadAfter = await req("/notifications/unread-count", { token: userToken });
+    assert.equal(unreadAfter.body.unreadCount, 0);
+
+    // Unit-check templates, escaping, permanent Telegram error classifier, and job queue worker
+    const notifSvc = await import("../dist/services/notifications.js");
+    const escaped = notifSvc.escapeTgHtml('<script>"x"&y</script>');
+    assert.equal(escaped, "&lt;script&gt;&quot;x&quot;&amp;y&lt;/script&gt;");
+
+    const welcome = notifSvc.MESSAGE_TEMPLATES.welcome("NEXMINE", "Mine. Earn. Grow.", "ref_123");
+    assert.match(welcome.body, /NEXMINE/);
+    assert.match(welcome.body, /ref_123/);
+
+    const err403 = notifSvc.isTelegramPermanentError({ error_code: 403, description: "Forbidden: bot was blocked by the user" });
+    assert.equal(err403.permanent, true);
+    assert.equal(err403.blocked, true);
+
+    const errDeact = notifSvc.isTelegramPermanentError({ error_code: 403, description: "Forbidden: user is deactivated" });
+    assert.equal(errDeact.permanent, true);
+    assert.equal(errDeact.deactivated, true);
+
+    const err429 = notifSvc.isTelegramPermanentError({ error_code: 429, parameters: { retry_after: 5 } });
+    assert.equal(err429.permanent, false);
+    assert.equal(err429.retryAfterSec, 5);
+
+    // Preference enforcement
+    assert.equal(notifSvc.isCategoryAllowed({ notify_mining_ready: false }, "mining"), false);
+    assert.equal(notifSvc.isCategoryAllowed({ notifications_muted: true }, "mining"), false);
+    assert.equal(notifSvc.isCategoryAllowed({ notifications_muted: true }, "warning"), true);
+
+    // Durable job queue dedupe + retry + blocked user handling
+    const { supabaseAdmin } = await import("../dist/lib/supabase.js");
+    const { data: uRow } = await supabaseAdmin.from("users").insert({
+      telegram_id: 999888777,
+      username: "job_test_user",
+      first_name: "Job",
+      status: "active",
+      notify_payments: true,
+    }).select("id").single();
+
+    const q1 = await notifSvc.queueTelegramNotificationJob({
+      userId: uRow.id,
+      telegramId: 999888777,
+      category: "payment",
+      title: "Test Payment",
+      body: "Body",
+      dedupeKey: "unit_dedupe_key_1",
+      maxAttempts: 2,
+    });
+    assert.equal(q1.queued, true);
+    const qDup = await notifSvc.queueTelegramNotificationJob({
+      userId: uRow.id,
+      telegramId: 999888777,
+      category: "payment",
+      title: "Test Payment",
+      body: "Body",
+      dedupeKey: "unit_dedupe_key_1",
+    });
+    assert.equal(qDup.queued, false);
+    assert.equal(qDup.reason, "duplicate");
+
+    // First send throws 429 -> job retried
+    const retryStats = await notifSvc.processPendingNotificationJobs({
+      sendFn: async () => {
+        const e = new Error("Too Many Requests");
+        e.error_code = 429;
+        e.parameters = { retry_after: 1 };
+        throw e;
+      },
+      paceMs: 0,
+    });
+    assert.ok(retryStats.retried >= 1);
+
+    // Fast-forward next_run_at and throw permanent 403 -> marks job & user blocked
+    const { data: jobsAfter } = await supabaseAdmin
+      .from("notification_jobs")
+      .select("id")
+      .eq("dedupe_key", "unit_dedupe_key_1");
+    await supabaseAdmin
+      .from("notification_jobs")
+      .update({ next_run_at: new Date(Date.now() - 10_000).toISOString() })
+      .eq("id", jobsAfter[0].id);
+
+    const blockStats = await notifSvc.processPendingNotificationJobs({
+      sendFn: async () => {
+        const e = new Error("Forbidden: bot was blocked by the user");
+        e.error_code = 403;
+        throw e;
+      },
+      paceMs: 0,
+    });
+    assert.ok(blockStats.blocked >= 1);
+
+    const { data: blockedUser } = await supabaseAdmin
+      .from("users")
+      .select("bot_blocked")
+      .eq("id", uRow.id)
+      .single();
+    assert.equal(blockedUser.bot_blocked, true);
+
+    // Subsequent queue for blocked user is skipped cleanly
+    const qBlocked = await notifSvc.queueTelegramNotificationJob({
+      userId: uRow.id,
+      telegramId: 999888777,
+      category: "payment",
+      title: "Should skip",
+      body: "Body",
+      dedupeKey: "unit_dedupe_key_2",
+    });
+    assert.equal(qBlocked.queued, false);
+    assert.equal(qBlocked.reason, "bot_blocked");
+  });
 });
+

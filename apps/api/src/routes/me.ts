@@ -11,27 +11,30 @@ meRouter.use("/streak", streakRouter);
 meRouter.get("/", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
-    const startOfUtcDay = new Date();
+    const nowMs = Date.now();
+    const startOfUtcDay = new Date(nowMs);
     startOfUtcDay.setUTCHours(0, 0, 0, 0);
 
     const [
-      { data: user, error },
-      { data: session },
+      userRes,
+      sessionRes,
       { data: lastSpin },
       { data: todayDice },
       { data: activeRefs },
       { count: totalReferred },
       { data: announcements },
+      { data: shopTiers },
+      unreadRes,
       cfg,
     ] = await Promise.all([
       supabaseAdmin
         .from("users")
-        .select("id, telegram_id, username, first_name, last_name, photo_url, nova, hashes, ton_balance, daily_rate, mining_power, base_mining_power, purchased_mining_power, bonus_mining_power, gift_claimed, status, notifications_muted, created_at, last_seen_at")
+        .select("id, telegram_id, username, first_name, last_name, photo_url, nova, hashes, ton_balance, daily_rate, mining_power, base_mining_power, purchased_mining_power, bonus_mining_power, gift_claimed, status, notifications_muted, notify_mining_ready, notify_referrals, notify_tasks, notify_payments, notify_announcements, created_at, last_seen_at")
         .eq("id", userId)
         .single(),
       supabaseAdmin
         .from("mining_sessions")
-        .select("id, started_at, claim_ready_at, claimed_at")
+        .select("id, started_at, claim_ready_at, claimed_at, session_hours, power_snapshot, base_power_snapshot, purchased_power_snapshot, bonus_power_snapshot, multiplier_snapshot, swap_rate_snapshot, estimated_hashes")
         .eq("user_id", userId)
         .is("claimed_at", null)
         .order("started_at", { ascending: false })
@@ -65,25 +68,113 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
         .eq("status", "sent")
         .order("created_at", { ascending: false })
         .limit(5),
+      supabaseAdmin
+        .from("shop_tiers")
+        .select("nova_power, daily_ton")
+        .eq("active", true),
+      supabaseAdmin
+        .from("notifications")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", userId)
+        .is("read_at", null),
       getPlatformConfig(),
     ]);
 
-    if (error) throw error;
+    let user = userRes.data;
+    if (userRes.error && /column .* does not exist/i.test(String(userRes.error.message ?? ""))) {
+      const fbUser = await supabaseAdmin
+        .from("users")
+        .select("id, telegram_id, username, first_name, last_name, photo_url, nova, hashes, ton_balance, daily_rate, mining_power, base_mining_power, purchased_mining_power, bonus_mining_power, gift_claimed, status, notifications_muted, created_at, last_seen_at")
+        .eq("id", userId)
+        .single();
+      if (fbUser.error) throw fbUser.error;
+      user = fbUser.data;
+    } else if (userRes.error) {
+      throw userRes.error;
+    }
+
+    let session = sessionRes.data;
+    if (sessionRes.error && /column .* does not exist/i.test(String(sessionRes.error.message ?? ""))) {
+      const fbSess = await supabaseAdmin
+        .from("mining_sessions")
+        .select("id, started_at, claim_ready_at, claimed_at")
+        .eq("user_id", userId)
+        .is("claimed_at", null)
+        .order("started_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      session = fbSess.data;
+    }
+
+    const tierList = Array.isArray(shopTiers) && shopTiers.length > 0 ? shopTiers : undefined;
+    const swapRate = Math.max(0.0001, Number(cfg.swap_hash_to_ton_rate ?? 11.5054));
+    const multiplier = Math.max(0, Number(cfg.mining_base_rate_multiplier ?? 1));
+    const sessionHours = MINING.sanitizeSessionHours(cfg.mining_session_hours ?? 24);
+    const basePower = Math.max(
+      Number(user?.base_mining_power ?? miningPowerFromNova(user?.nova)),
+      miningPowerFromNova(user?.nova)
+    );
+    const purchasedPower = Math.max(0, Number(user?.purchased_mining_power ?? 0));
+    const bonusPower = Math.max(0, Number(user?.bonus_mining_power ?? 0));
+
+    const currentMetrics = MINING.calculateMiningMetrics({
+      basePower,
+      purchasedPower,
+      bonusPower,
+      multiplier,
+      swapRate,
+      sessionHours,
+      tierList,
+    });
+
+    let miningPayload: any = null;
+    if (session) {
+      const startMs = new Date(session.started_at).getTime();
+      const endMs = new Date(session.claim_ready_at).getTime();
+      const derivedHours =
+        Number.isFinite(startMs) && endMs > startMs
+          ? MINING.sanitizeSessionHours((endMs - startMs) / (60 * 60 * 1000))
+          : sessionHours;
+      const activeHours = MINING.sanitizeSessionHours(session.session_hours ?? derivedHours);
+      const claimMetrics = MINING.calculateMiningMetrics({
+        basePower: Math.max(basePower, Number(session.base_power_snapshot ?? 0)),
+        purchasedPower: Math.max(purchasedPower, Number(session.purchased_power_snapshot ?? 0)),
+        bonusPower: Math.max(bonusPower, Number(session.bonus_power_snapshot ?? 0)),
+        multiplier: Number(session.multiplier_snapshot ?? multiplier),
+        swapRate: Number(session.swap_rate_snapshot ?? swapRate),
+        sessionHours: activeHours,
+        tierList,
+      });
+      const progressInfo = MINING.computeSessionProgress({
+        startedAt: session.started_at,
+        claimReadyAt: session.claim_ready_at,
+        targetHashes: claimMetrics.hashesPerSession,
+        nowMs,
+      });
+      miningPayload = {
+        sessionId: session.id,
+        startedAt: session.started_at,
+        claimReadyAt: session.claim_ready_at,
+        sessionHours: activeHours,
+        powerSnapshot: claimMetrics.power.totalPower,
+        estimatedHashes: claimMetrics.hashesPerSession,
+        accruedHashes: progressInfo.accruedHashes,
+        claimableHashes: progressInfo.claimableHashes,
+        progress: progressInfo.progress,
+        remainingMs: progressInfo.remainingMs,
+        durationMs: progressInfo.durationMs,
+        claimable: progressInfo.claimable,
+      };
+    }
 
     const qualifiedFriends = (activeRefs ?? []).filter((r: any) => !r.flagged_abuse).length;
 
     res.json({
+      serverTime: nowMs,
+      unreadNotifications: unreadRes.error ? 0 : Number(unreadRes.count ?? 0),
       user,
-      mining: session
-        ? {
-            sessionId: session.id,
-            startedAt: session.started_at,
-            claimReadyAt: session.claim_ready_at,
-            claimable: session.claim_ready_at
-              ? new Date(session.claim_ready_at).getTime() <= Date.now()
-              : false,
-          }
-        : null,
+      mining: miningPayload,
+      miningMetrics: currentMetrics,
       slots: { nextAvailableAt: lastSpin?.next_available_at ?? null },
       dice: {
         todayRolled: !!todayDice,
@@ -104,13 +195,13 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
         maintenanceMode: !!cfg.maintenance_mode,
         maintenanceMessage: cfg.maintenance_message ?? "",
         miningEnabled: cfg.mining_enabled !== false,
-        miningSessionHours: Number(cfg.mining_session_hours ?? 24),
+        miningSessionHours: sessionHours,
         miningNovaPerClaim: Number(cfg.mining_nova_per_claim ?? 1300),
-        miningRateMultiplier: Number(cfg.mining_base_rate_multiplier ?? 1),
+        miningRateMultiplier: multiplier,
         slotsEnabled: cfg.games_slots_enabled !== false,
         diceEnabled: cfg.games_dice_enabled !== false,
         swapEnabled: cfg.swap_enabled !== false,
-        swapHashToTonRate: Number(cfg.swap_hash_to_ton_rate ?? 11.5054),
+        swapHashToTonRate: swapRate,
         withdrawalsEnabled: cfg.withdrawals_enabled !== false,
         minWithdrawTon: Number(cfg.min_withdraw_ton ?? 2.0),
         withdrawRequiredRefs: Number(cfg.withdraw_required_refs ?? 5),
@@ -129,13 +220,14 @@ meRouter.get("/", requireAuth, async (req, res, next) => {
 meRouter.patch("/mining-power", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
-    const [{ data: user, error }, cfg] = await Promise.all([
+    const [{ data: user, error }, cfg, { data: shopTiers }] = await Promise.all([
       supabaseAdmin
         .from("users")
         .select("nova, base_mining_power, purchased_mining_power, bonus_mining_power")
         .eq("id", userId)
         .single(),
       getPlatformConfig(),
+      supabaseAdmin.from("shop_tiers").select("nova_power, daily_ton").eq("active", true),
     ]);
     if (error) throw error;
 
@@ -145,7 +237,8 @@ meRouter.patch("/mining-power", requireAuth, async (req, res, next) => {
     const totalPower = MINING.totalPower(basePower, purchasedPower, bonusPower);
     const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
     const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
-    const dailyRate = MINING.hashesPerSession({ basePower, purchasedPower, bonusPower }, mult, swapRate);
+    const tierList = Array.isArray(shopTiers) && shopTiers.length > 0 ? shopTiers : undefined;
+    const dailyRate = MINING.hashesPerDay({ basePower, purchasedPower, bonusPower }, mult, swapRate, tierList);
 
     await supabaseAdmin
       .from("users")
@@ -171,12 +264,46 @@ meRouter.patch("/mining-power", requireAuth, async (req, res, next) => {
 meRouter.patch("/preferences", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
-    const notificationsMuted = Boolean(req.body?.notificationsMuted);
-    await supabaseAdmin
-      .from("users")
-      .update({ notifications_muted: notificationsMuted })
-      .eq("id", userId);
-    res.json({ ok: true, notificationsMuted });
+    const body = req.body ?? {};
+    const patch: Record<string, boolean> = {};
+    if (typeof body.notificationsMuted === "boolean") patch.notifications_muted = body.notificationsMuted;
+    if (typeof body.notifyMiningReady === "boolean") patch.notify_mining_ready = body.notifyMiningReady;
+    if (typeof body.notifyReferrals === "boolean") patch.notify_referrals = body.notifyReferrals;
+    if (typeof body.notifyTasks === "boolean") patch.notify_tasks = body.notifyTasks;
+    if (typeof body.notifyPayments === "boolean") patch.notify_payments = body.notifyPayments;
+    if (typeof body.notifyAnnouncements === "boolean") patch.notify_announcements = body.notifyAnnouncements;
+
+    if (Object.keys(patch).length === 0 && "notificationsMuted" in body) {
+      patch.notifications_muted = Boolean(body.notificationsMuted);
+    }
+
+    if (Object.keys(patch).length > 0) {
+      const upd = await supabaseAdmin.from("users").update(patch).eq("id", userId);
+      if (upd.error && /column .* does not exist/i.test(String(upd.error.message ?? ""))) {
+        if ("notifications_muted" in patch) {
+          await supabaseAdmin
+            .from("users")
+            .update({ notifications_muted: patch.notifications_muted })
+            .eq("id", userId);
+        }
+      } else if (upd.error) {
+        throw upd.error;
+      }
+    }
+
+    const camelPrefs: Record<string, boolean> = {};
+    if ("notifications_muted" in patch) camelPrefs.notificationsMuted = patch.notifications_muted;
+    if ("notify_mining_ready" in patch) camelPrefs.notifyMiningReady = patch.notify_mining_ready;
+    if ("notify_referrals" in patch) camelPrefs.notifyReferrals = patch.notify_referrals;
+    if ("notify_tasks" in patch) camelPrefs.notifyTasks = patch.notify_tasks;
+    if ("notify_payments" in patch) camelPrefs.notifyPayments = patch.notify_payments;
+    if ("notify_announcements" in patch) camelPrefs.notifyAnnouncements = patch.notify_announcements;
+
+    res.json({
+      ok: true,
+      ...(patch.notifications_muted !== undefined ? { notificationsMuted: patch.notifications_muted } : {}),
+      preferences: camelPrefs,
+    });
   } catch (err) {
     next(err);
   }
@@ -185,7 +312,7 @@ meRouter.patch("/preferences", requireAuth, async (req, res, next) => {
 meRouter.get("/transactions", requireAuth, async (req, res, next) => {
   try {
     const userId = (req as any).auth!.sub;
-    const limit = Math.min(Number(req.query.limit ?? 50), 100);
+    const limit = Math.min(Math.max(1, Number(req.query.limit ?? 50)), 100);
     const { data, error } = await supabaseAdmin
       .from("ledger_transactions")
       .select("id, asset, amount, balance_after, tx_type, description, reference_id, created_at")
@@ -242,6 +369,7 @@ meRouter.get("/config", requireAuth, async (_req: any, res: any, next: any) => {
       withdrawRequiredRefs: Number(cfg.withdraw_required_refs ?? 5),
       miningEnabled: cfg.mining_enabled !== false,
       maintenanceMode: !!cfg.maintenance_mode,
+      miningSessionHours: MINING.sanitizeSessionHours(cfg.mining_session_hours ?? 24),
     });
   } catch (err) {
     next(err);

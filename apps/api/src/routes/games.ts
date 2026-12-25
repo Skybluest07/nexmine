@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth.js";
 import { supabaseAdmin } from "../lib/supabase.js";
@@ -7,8 +8,63 @@ import { recordActivity, recordLedger } from "../services/ledger.js";
 
 export const gamesRouter = Router();
 
-// Per-user in-process spin mutex (prevents burst double-spins on single instance while DB enforces daily limits)
+// Per-user in-process mutexes prevent burst double-actions on a single instance
+// while DB unique indexes & atomic RPCs enforce global consistency.
 const activeSpinLocks = new Set<string>();
+const activeDiceLocks = new Set<string>();
+
+function secureRandomFloat(): number {
+  return crypto.randomInt(0, 1_000_000_000) / 1_000_000_000;
+}
+
+gamesRouter.get("/history", requireAuth, async (req, res, next) => {
+  try {
+    const userId = (req as any).auth!.sub;
+    const [spinsRes, diceRes] = await Promise.all([
+      supabaseAdmin
+        .from("slot_spins")
+        .select("id, reels, reward, spun_at")
+        .eq("user_id", userId)
+        .order("spun_at", { ascending: false })
+        .limit(20),
+      supabaseAdmin
+        .from("dice_rolls")
+        .select("id, value, reward, rolled_at")
+        .eq("user_id", userId)
+        .order("rolled_at", { ascending: false })
+        .limit(20),
+    ]);
+    if (spinsRes.error) throw spinsRes.error;
+    if (diceRes.error) throw diceRes.error;
+
+    const merged = [
+      ...(spinsRes.data ?? []).map((s: any) => ({
+        id: s.id,
+        game: "slots",
+        result: Array.isArray(s.reels) ? s.reels.join(" · ") : String(s.reels ?? ""),
+        reward: Number(s.reward ?? 0),
+        playedAt: s.spun_at,
+      })),
+      ...(diceRes.data ?? []).map((d: any) => ({
+        id: d.id,
+        game: "dice",
+        result: `Rolled ${d.value}`,
+        reward: Number(d.reward ?? 0),
+        playedAt: d.rolled_at,
+      })),
+    ]
+      .sort((a, b) => new Date(b.playedAt).getTime() - new Date(a.playedAt).getTime())
+      .slice(0, 30);
+
+    res.json({
+      slots: spinsRes.data ?? [],
+      dice: diceRes.data ?? [],
+      history: merged,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
   const userId = (req as any).auth!.sub;
@@ -53,13 +109,13 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
       return res.status(429).json({
         error: "Slots cooling down",
         nextAvailableAt: lastSpin.next_available_at,
+        serverTime: Date.now(),
       });
     }
 
-    const outcome = SLOTS.rollOutcome();
-    const cooldownSec =
-      Math.floor(Math.random() * (SLOTS.COOLDOWN_MAX_SEC - SLOTS.COOLDOWN_MIN_SEC + 1)) +
-      SLOTS.COOLDOWN_MIN_SEC;
+    // Cryptographically strong server-side randomness (odds & payouts unchanged)
+    const outcome = SLOTS.rollOutcome(secureRandomFloat);
+    const cooldownSec = crypto.randomInt(SLOTS.COOLDOWN_MIN_SEC, SLOTS.COOLDOWN_MAX_SEC + 1);
     const now = new Date();
     const nextAvailableAt = new Date(now.getTime() + cooldownSec * 1000);
 
@@ -75,7 +131,6 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
       .select("id")
       .single();
 
-    // STRICT: Never credit rewards if the spin record failed to persist
     if (spinErr || !spinRow?.id) {
       if (spinErr?.code === "23505") {
         return res.status(429).json({ error: "Duplicate spin request rejected." });
@@ -116,6 +171,7 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
       reward: outcome.reward,
       nextAvailableAt: nextAvailableAt.toISOString(),
       nova: nextNova,
+      serverTime: Date.now(),
     });
   } catch (err) {
     next(err);
@@ -125,8 +181,12 @@ gamesRouter.post("/slots/spin", requireAuth, async (req, res, next) => {
 });
 
 gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
+  const userId = (req as any).auth!.sub;
+  if (activeDiceLocks.has(userId)) {
+    return res.status(429).json({ error: "Dice roll already in progress. Please wait." });
+  }
+  activeDiceLocks.add(userId);
   try {
-    const userId = (req as any).auth!.sub;
     const cfg = await getPlatformConfig();
 
     if (cfg.maintenance_mode) {
@@ -147,7 +207,8 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
       .maybeSingle();
     if (today) return res.status(429).json({ error: "Already rolled today" });
 
-    const value = 1 + Math.floor(Math.random() * 6);
+    // Cryptographically strong server-side randomness (1..6 uniform)
+    const value = crypto.randomInt(1, 7);
     const reward = DICE.rewardFor(value);
     const nowIso = new Date().toISOString();
     const utcDay = nowIso.slice(0, 10);
@@ -163,8 +224,6 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
       .select("id")
       .single();
 
-    // CRITICAL FIX: Abort immediately if DB insert failed (e.g., concurrent 23505 unique conflict)
-    // so a duplicate roll NEVER credits NOVA twice!
     if (diceErr || !diceRow?.id) {
       if (diceErr?.code === "23505") {
         return res.status(429).json({ error: "Already rolled today" });
@@ -200,8 +259,10 @@ gamesRouter.post("/dice/roll", requireAuth, async (req, res, next) => {
       nextNova = updated ? Number(updated.nova ?? 0) : null;
     }
 
-    res.json({ value, reward, nova: nextNova });
+    res.json({ value, reward, nova: nextNova, serverTime: Date.now() });
   } catch (err) {
     next(err);
+  } finally {
+    activeDiceLocks.delete(userId);
   }
 });

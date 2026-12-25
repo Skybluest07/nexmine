@@ -1090,3 +1090,298 @@ button:disabled {
   display: flex;
   justify-content: center;
 }
+
+/* ── Enhanced Mining Core Progress Ring, Particles & Claim Burst ─────────── */
+.nm-core-progress-svg {
+  position: absolute;
+  inset: -4px;
+  width: 278px;
+  height: 278px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.nm-core-progress-track {
+  fill: none;
+  stroke: rgba(255, 255, 255, 0.06);
+  stroke-width: 4;
+}
+
+.nm-core-progress-arc {
+  fill: none;
+  stroke-width: 4.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.5s ease, stroke 0.3s ease;
+}
+
+@keyframes orbitParticle {
+  0% { transform: rotate(0deg) translateX(132px) scale(0.8); opacity: 0.25; }
+  50% { opacity: 0.95; transform: rotate(180deg) translateX(132px) scale(1.15); }
+  100% { transform: rotate(360deg) translateX(132px) scale(0.8); opacity: 0.25; }
+}
+
+.nm-core-particle {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  margin: -3px 0 0 -3px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 10px var(--green), 0 0 16px var(--gold);
+  pointer-events: none;
+  z-index: 4;
+  animation: orbitParticle 8s linear infinite;
+}
+
+.nm-core-particle.p2 {
+  width: 5px;
+  height: 5px;
+  margin: -2.5px 0 0 -2.5px;
+  background: var(--gold);
+  animation-duration: 11s;
+  animation-delay: -3.5s;
+}
+
+.nm-core-particle.p3 {
+  width: 4px;
+  height: 4px;
+  margin: -2px 0 0 -2px;
+  background: var(--green);
+  animation-duration: 13s;
+  animation-delay: -7s;
+}
+
+@keyframes claimBurst {
+  0% { transform: scale(0.6); opacity: 0.95; border-width: 6px; }
+  100% { transform: scale(1.38); opacity: 0; border-width: 1px; }
+}
+
+.nm-claim-burst {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 4px solid var(--gold);
+  box-shadow: 0 0 40px rgba(245, 200, 66, 0.7), inset 0 0 30px rgba(57, 255, 138, 0.5);
+  pointer-events: none;
+  z-index: 5;
+  animation: claimBurst 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* ── Unread Badge Dot & Status Pills ──────────────────────────────────────── */
+.nm-icon-btn {
+  position: relative;
+}
+
+.nm-badge-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--red);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--bg);
+}
+
+.nm-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-display);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.nm-status-pill.ok {
+  border-color: var(--border-green);
+  background: rgba(57, 255, 138, 0.12);
+  color: var(--green);
+}
+
+.nm-status-pill.warn {
+  border-color: var(--border-gold);
+  background: rgba(245, 200, 66, 0.12);
+  color: var(--gold);
+}
+
+.nm-status-pill.err {
+  border-color: rgba(255, 77, 109, 0.45);
+  background: rgba(255, 77, 109, 0.12);
+  color: #ff9cb0;
+}
+
+.nm-status-pill.info {
+  border-color: rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--blue);
+}
+
+.nm-status-pill.pending {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-muted);
+}
+
+/* ── Notifications & Settings Controls ────────────────────────────────────── */
+.nm-notif-row {
+  width: 100%;
+  display: block;
+  border-radius: 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+  color: inherit;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.nm-notif-row.unread {
+  border-color: var(--border-gold);
+  background: rgba(245, 200, 66, 0.07);
+}
+
+.nm-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.nm-toggle-row:last-of-type {
+  border-bottom: none;
+}
+
+.nm-switch {
+  position: relative;
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  padding: 0;
+  flex-shrink: 0;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.nm-switch.on {
+  border-color: var(--green);
+  background: rgba(57, 255, 138, 0.28);
+}
+
+.nm-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.2s ease;
+}
+
+.nm-switch.on .nm-switch-knob {
+  transform: translateX(20px);
+  background: var(--green);
+}
+
+/* ── Loading Skeleton Shimmer ─────────────────────────────────────────────── */
+.nm-skeleton {
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.03) 25%, rgba(255, 255, 255, 0.08) 50%, rgba(255, 255, 255, 0.03) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.6s linear infinite;
+}
+
+/* ── 5-column History Subtabs & Balance Breakdown ─────────────────────────── */
+.nm-subtabs.five {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+.nm-subtabs.five .nm-subtab {
+  font-size: 9px;
+  padding: 8px 2px;
+}
+
+.nm-balance-strip {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.nm-balance-tile {
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.nm-balance-tile.ready {
+  border-color: var(--border-gold);
+  background: rgba(245, 200, 66, 0.09);
+}
+
+/* ── Focus Accessibility & Battery Saving (Hidden Tab) ────────────────────── */
+button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 2px;
+}
+
+.nm-paused *, .nm-paused *::before, .nm-paused *::after {
+  animation-play-state: paused !important;
+}
+
+/* ── Responsive Tight Mobile Screens (<= 360px) ───────────────────────────── */
+@media (max-width: 360px) {
+  .nm-header {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .nm-brand-name {
+    font-size: 11.5px;
+  }
+  .nm-pill {
+    font-size: 10px;
+    padding: 4px 7px;
+  }
+  .nm-pill-btn {
+    font-size: 11px;
+    padding: 4px 8px;
+  }
+  .nm-core-outer {
+    transform: scale(0.9);
+  }
+}
+
+/* ── Reduced Motion Accessibility ─────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .nm-scanline,
+  .nm-core-particle {
+    display: none !important;
+  }
+}

@@ -12,87 +12,199 @@ export const BRAND = {
 
 // ── MINING ───────────────────────────────────────────────────────────────────
 export const MINING = {
+  DEFAULT_SESSION_HOURS: 24,
   SESSION_DURATION_MS: 24 * 60 * 60 * 1000,
   DEFAULT_POWER: 1000,
   NOVA_PER_CLAIM: 1300,
   BASE_RATES: {
-    1_000:  0.00043458, // Starter  → ~40 days
-    2_000:  0.00049666, // Rising   → ~35 days
-    5_000:  0.00057944, // Advanced → ~30 days
-    10_000: 0.00086916, // Master   → ~20 days
-    25_000: 0.00115888, // Elite    → ~15 days
-    50_000: 0.00173832, // Apex     → ~10 days
+    1_000:  0.00043458, // Starter  → ~40 days (per 24h)
+    2_000:  0.00049666, // Rising   → ~35 days (per 24h)
+    5_000:  0.00057944, // Advanced → ~30 days (per 24h)
+    10_000: 0.00086916, // Master   → ~20 days (per 24h)
+    25_000: 0.00115888, // Elite    → ~15 days (per 24h)
+    50_000: 0.00173832, // Apex     → ~10 days (per 24h)
   },
-  // Base hashes/session from NXP-tier power (capped at Apex 50K).
+  sanitizeSessionHours(hours) {
+    const n = Number(hours);
+    if (!Number.isFinite(n) || n <= 0) return MINING.DEFAULT_SESSION_HOURS;
+    return Math.min(168, Math.max(1, n));
+  },
+  // Precise decimal rounding helper to prevent IEEE-754 drift
+  round(value, decimals = 8) {
+    const factor = 10 ** decimals;
+    const n = Number(value);
+    if (!Number.isFinite(n)) return 0;
+    return Math.round((n + Number.EPSILON) * factor) / factor;
+  },
+  // Base hashes per 24-hour day from NXP-tier power (capped at Apex 50K).
   baseHashesPerSession(basePower, multiplier = 1) {
-    const p = Math.max(1000, Number(basePower || MINING.DEFAULT_POWER));
+    const p = Math.max(MINING.DEFAULT_POWER, Number(basePower || MINING.DEFAULT_POWER));
     const tiers = [1_000, 2_000, 5_000, 10_000, 25_000, 50_000];
     let matched = 1_000;
     for (const t of tiers) {
       if (p >= t) matched = t;
     }
     const base = MINING.BASE_RATES[matched] ?? MINING.BASE_RATES[1_000];
-    return +(base * Number(multiplier || 1)).toFixed(8);
+    return MINING.round(base * Math.max(0, Number(multiplier ?? 1)), 8);
   },
-  // Incremental hashes/session from purchased shop upgrade power,
+  // Incremental daily TON from purchased shop upgrade or bonus power,
   // mathematically anchored to advertised SHOP.TIERS dailyTon values
   // so 8.75M power yields ~0.04861 TON/day instead of linearly exploding.
   purchasedBonusDailyTon(purchasedPower, tierList = SHOP.TIERS) {
     const p = Math.max(0, Number(purchasedPower || 0));
     if (p <= 0) return 0;
-    const sorted = [...tierList]
+    const list = Array.isArray(tierList) && tierList.length > 0 ? tierList : SHOP.TIERS;
+    const sorted = [...list]
       .map((t) => ({ power: Number(t.novaPower ?? t.nova_power ?? 0), dailyTon: Number(t.dailyTon ?? t.daily_ton ?? 0) }))
       .filter((t) => t.power > 0 && t.dailyTon > 0)
       .sort((a, b) => a.power - b.power);
     if (sorted.length === 0) return 0;
     if (p <= sorted[0].power) {
-      return +(sorted[0].dailyTon * (p / sorted[0].power)).toFixed(8);
+      return MINING.round(sorted[0].dailyTon * (p / sorted[0].power), 8);
     }
     for (let i = 1; i < sorted.length; i++) {
       const prev = sorted[i - 1];
       const curr = sorted[i];
       if (p <= curr.power) {
         const ratio = (p - prev.power) / (curr.power - prev.power);
-        return +(prev.dailyTon + ratio * (curr.dailyTon - prev.dailyTon)).toFixed(8);
+        return MINING.round(prev.dailyTon + ratio * (curr.dailyTon - prev.dailyTon), 8);
       }
     }
     const top = sorted[sorted.length - 1];
-    // Diminishing linear continuation above top tier matching top tier's TON/power efficiency
-    return +(top.dailyTon * (p / top.power)).toFixed(8);
+    // Continuation above top tier matching top tier's TON/power efficiency
+    return MINING.round(top.dailyTon * (p / top.power), 8);
   },
-  // Total hashes/session combining base tier power + purchased upgrade power + bonus power.
-  hashesPerSession(powerOrBreakdown, multiplier = 1, rate = SWAP.HASH_TO_TON_RATE) {
-    const mult = Number(multiplier || 1);
-    const swapRate = Math.max(0.0001, Number(rate || SWAP.HASH_TO_TON_RATE));
+  // Normalize power breakdown so base, purchased, and bonus are never double-counted or negative.
+  normalizePowerBreakdown(powerOrBreakdown) {
     if (powerOrBreakdown && typeof powerOrBreakdown === "object") {
-      const baseH = MINING.baseHashesPerSession(powerOrBreakdown.basePower ?? MINING.DEFAULT_POWER, 1);
-      const purchTon = MINING.purchasedBonusDailyTon(powerOrBreakdown.purchasedPower ?? 0);
-      const bonusTon = MINING.purchasedBonusDailyTon(powerOrBreakdown.bonusPower ?? 0);
-      const extraH = (purchTon + bonusTon) / swapRate;
-      return +((baseH + extraH) * mult).toFixed(8);
+      const basePower = Math.max(MINING.DEFAULT_POWER, Math.round(Number(powerOrBreakdown.basePower ?? MINING.DEFAULT_POWER)));
+      const purchasedPower = Math.max(0, Math.round(Number(powerOrBreakdown.purchasedPower ?? 0)));
+      const bonusPower = Math.max(0, Math.round(Number(powerOrBreakdown.bonusPower ?? 0)));
+      return {
+        basePower,
+        purchasedPower,
+        bonusPower,
+        totalPower: basePower + purchasedPower + bonusPower,
+      };
     }
-    // Backward-compatible numeric argument:
-    // Values <= 50,000 match base tier rates; values > 50,000 treat excess as purchased upgrade power.
-    const total = Math.max(1000, Number(powerOrBreakdown || MINING.DEFAULT_POWER));
-    if (total <= 50_000 && MINING.BASE_RATES[total] !== undefined) {
-      return +(MINING.BASE_RATES[total] * mult).toFixed(8);
-    }
+    const total = Math.max(MINING.DEFAULT_POWER, Math.round(Number(powerOrBreakdown || MINING.DEFAULT_POWER)));
     const baseCap = Math.min(total, 50_000);
     const extraPower = Math.max(0, total - 50_000);
-    const baseH = MINING.baseHashesPerSession(baseCap, 1);
-    const extraH = MINING.purchasedBonusDailyTon(extraPower) / swapRate;
-    return +((baseH + extraH) * mult).toFixed(8);
+    return {
+      basePower: baseCap,
+      purchasedPower: extraPower,
+      bonusPower: 0,
+      totalPower: total,
+    };
   },
-  dailyTon(powerOrBreakdown, rate = SWAP.HASH_TO_TON_RATE, multiplier = 1) {
-    return +(MINING.hashesPerSession(powerOrBreakdown, multiplier, rate) * Number(rate)).toFixed(5);
+  // Authoritative 24-hour (daily) hashes yield combining base + purchased + bonus power.
+  // Optional sessionHours scales the return ONLY when explicitly passed (!= 24).
+  hashesPerDay(powerOrBreakdown, multiplier = 1, rate = SWAP.HASH_TO_TON_RATE, tierList = SHOP.TIERS) {
+    const mult = Math.max(0, Number(multiplier ?? 1));
+    const swapRate = Math.max(0.0001, Number(rate || SWAP.HASH_TO_TON_RATE));
+    const b = MINING.normalizePowerBreakdown(powerOrBreakdown);
+    const baseH = MINING.baseHashesPerSession(b.basePower, 1);
+    const purchTon = MINING.purchasedBonusDailyTon(b.purchasedPower, tierList);
+    const bonusTon = MINING.purchasedBonusDailyTon(b.bonusPower, tierList);
+    const extraH = (purchTon + bonusTon) / swapRate;
+    return MINING.round((baseH + extraH) * mult, 8);
+  },
+  // Backward-compatible hashesPerSession:
+  // When sessionHours is omitted (or 24), equals hashesPerDay.
+  // When sessionHours != 24 (e.g. 8h or 12h), scales linearly by sessionHours / 24
+  // so shorter sessions never inflate daily earnings.
+  hashesPerSession(powerOrBreakdown, multiplier = 1, rate = SWAP.HASH_TO_TON_RATE, sessionHours = 24, tierList = SHOP.TIERS) {
+    const hours = MINING.sanitizeSessionHours(sessionHours);
+    const perDay = MINING.hashesPerDay(powerOrBreakdown, multiplier, rate, tierList);
+    if (hours === 24) return perDay;
+    return MINING.round(perDay * (hours / 24), 8);
+  },
+  // Single authoritative calculation bundle shared by API & client UI.
+  calculateMiningMetrics({
+    basePower = MINING.DEFAULT_POWER,
+    purchasedPower = 0,
+    bonusPower = 0,
+    multiplier = 1,
+    swapRate = SWAP.HASH_TO_TON_RATE,
+    sessionHours = 24,
+    tierList = SHOP.TIERS,
+  } = {}) {
+    const power = MINING.normalizePowerBreakdown({ basePower, purchasedPower, bonusPower });
+    const hours = MINING.sanitizeSessionHours(sessionHours);
+    const safeRate = Math.max(0.0001, Number(swapRate || SWAP.HASH_TO_TON_RATE));
+    const safeMult = Math.max(0, Number(multiplier ?? 1));
+    const hashesPerDay = MINING.hashesPerDay(power, safeMult, safeRate, tierList);
+    const hashesPerSession = hours === 24 ? hashesPerDay : MINING.round(hashesPerDay * (hours / 24), 8);
+    const hashesPerHour = MINING.round(hashesPerDay / 24, 8);
+    const tonPerDay = MINING.round(hashesPerDay * safeRate, 5);
+    const tonPerHour = MINING.round(tonPerDay / 24, 6);
+    const tonPerMonth = MINING.round(tonPerDay * 30, 4);
+    const tonPerSession = MINING.round(hashesPerSession * safeRate, 6);
+    return {
+      power,
+      multiplier: safeMult,
+      swapRate: safeRate,
+      sessionHours: hours,
+      hashesPerHour,
+      hashesPerSession,
+      hashesPerDay,
+      tonPerHour,
+      tonPerSession,
+      tonPerDay,
+      tonPerMonth,
+    };
+  },
+  // Server-authoritative session progress helper (supports server-to-client clock offset).
+  computeSessionProgress({ startedAt, claimReadyAt, targetHashes = 0, nowMs = Date.now() } = {}) {
+    if (!startedAt || !claimReadyAt) {
+      return {
+        active: false,
+        claimable: false,
+        progress: 0,
+        elapsedMs: 0,
+        remainingMs: 0,
+        durationMs: 0,
+        accruedHashes: 0,
+        claimableHashes: 0,
+      };
+    }
+    const startMs = new Date(startedAt).getTime();
+    const endMs = new Date(claimReadyAt).getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+      return {
+        active: false,
+        claimable: false,
+        progress: 0,
+        elapsedMs: 0,
+        remainingMs: 0,
+        durationMs: 0,
+        accruedHashes: 0,
+        claimableHashes: 0,
+      };
+    }
+    const durationMs = endMs - startMs;
+    const elapsedMs = Math.min(durationMs, Math.max(0, nowMs - startMs));
+    const remainingMs = Math.max(0, endMs - nowMs);
+    const progress = elapsedMs / durationMs;
+    const claimable = remainingMs === 0;
+    const safeTarget = Math.max(0, Number(targetHashes || 0));
+    const accruedHashes = MINING.round(safeTarget * progress, 8);
+    return {
+      active: true,
+      claimable,
+      progress,
+      elapsedMs,
+      remainingMs,
+      durationMs,
+      accruedHashes,
+      claimableHashes: claimable ? MINING.round(safeTarget, 8) : 0,
+    };
+  },
+  dailyTon(powerOrBreakdown, rate = SWAP.HASH_TO_TON_RATE, multiplier = 1, tierList = SHOP.TIERS) {
+    return MINING.round(MINING.hashesPerDay(powerOrBreakdown, multiplier, rate, tierList) * Number(rate), 5);
   },
   totalPower(basePower, purchasedPower = 0, bonusPower = 0) {
-    return Math.max(
-      MINING.DEFAULT_POWER,
-      Math.round(Number(basePower || MINING.DEFAULT_POWER)) +
-        Math.max(0, Math.round(Number(purchasedPower || 0))) +
-        Math.max(0, Math.round(Number(bonusPower || 0)))
-    );
+    return MINING.normalizePowerBreakdown({ basePower, purchasedPower, bonusPower }).totalPower;
   },
 };
 
@@ -172,17 +284,17 @@ export const SLOTS = {
   TWO_MATCH_REWARD: 3,
   COOLDOWN_MIN_SEC: 25,
   COOLDOWN_MAX_SEC: 7200,
-  rollOutcome() {
-    const r = Math.random();
+  rollOutcome(rng = Math.random) {
+    const r = rng();
     let reels;
     if (r < 0.12) {
       reels = ["N", "N", "N"];
     } else if (r < 0.35) {
       const pool = SLOTS.SYMBOLS.slice(1);
-      const sym = pool[Math.floor(Math.random() * pool.length)];
+      const sym = pool[Math.floor(rng() * pool.length)];
       reels = [sym, sym, sym];
     } else {
-      reels = [randSym(), randSym(), randSym()];
+      reels = [randSym(rng), randSym(rng), randSym(rng)];
     }
     const combo = reels.join("");
     let reward = SLOTS.TRIPLE_REWARDS[combo] ?? 0;
@@ -196,8 +308,8 @@ export const SLOTS = {
   },
 };
 
-function randSym() {
-  return SLOTS.SYMBOLS[Math.floor(Math.random() * SLOTS.SYMBOLS.length)];
+function randSym(rng = Math.random) {
+  return SLOTS.SYMBOLS[Math.floor(rng() * SLOTS.SYMBOLS.length)];
 }
 
 // ── DAILY DICE ───────────────────────────────────────────────────────────────

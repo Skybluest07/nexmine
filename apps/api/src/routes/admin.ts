@@ -11,6 +11,7 @@ import { recordActivity, recordAdminAudit, recordLedger } from "../services/ledg
 import { verifyTonIncomingPayment } from "../services/tonVerify.js";
 import { broadcastTelegramMessage, getBot, syncTelegramWebhook } from "../bot/index.js";
 import { updateReferralStatus } from "../cron/updateReferralStatus.js";
+import { MESSAGE_TEMPLATES, createInAppNotification, notifyUser } from "../services/notifications.js";
 
 export const adminRouter = Router();
 
@@ -402,6 +403,15 @@ adminRouter.patch("/users/:id/status", requireAdmin, requirePermission("users"),
       ipAddress: getClientIp(req),
     });
 
+    const tmpl = MESSAGE_TEMPLATES.accountWarning(status, reason);
+    notifyUser({
+      userId: id,
+      category: "warning",
+      title: tmpl.title,
+      body: tmpl.body,
+      metadata: { status, reason: reason ?? null },
+    }).catch(() => {});
+
     res.json({ ok: true, status });
   } catch (err) {
     next(err);
@@ -702,6 +712,19 @@ adminRouter.patch("/withdrawals/:id", requireAdmin, requirePermission("withdrawa
       ipAddress: getClientIp(req),
     });
 
+    const wdTmpl =
+      action === "approve"
+        ? MESSAGE_TEMPLATES.withdrawalConfirmed(Number(row.amount_ton), txHash)
+        : MESSAGE_TEMPLATES.withdrawalRejected(Number(row.amount_ton), notes);
+    notifyUser({
+      userId: row.user_id,
+      category: "payment",
+      title: wdTmpl.title,
+      body: wdTmpl.body,
+      metadata: { withdrawalId: id, action, amountTon: Number(row.amount_ton), txHash: txHash ?? null },
+      dedupeKey: `wd_${action}:${id}`,
+    }).catch(() => {});
+
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -815,7 +838,7 @@ adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"),
       const bonusPower = Number(user?.bonus_mining_power ?? 0);
       const swapRate = Number(cfg.swap_hash_to_ton_rate ?? 11.5054);
       const mult = Number(cfg.mining_base_rate_multiplier ?? 1);
-      const nextDailyRate = MINING.hashesPerSession(
+      const nextDailyHashes = MINING.hashesPerDay(
         { basePower: nextBase, purchasedPower: nextPurchased, bonusPower },
         mult,
         swapRate
@@ -827,7 +850,7 @@ adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"),
         p_verification_status: row.verification_status === "verified" ? "verified" : "manual_approved",
         p_note: note ?? null,
         p_base_power: nextBase,
-        p_daily_rate: nextDailyRate,
+        p_daily_rate: nextDailyHashes,
       });
       if (confirmErr || !confirmRes || !confirmRes[0]) {
         return res.status(409).json({ error: confirmErr?.message ?? "Purchase already processed" });
@@ -867,6 +890,19 @@ adminRouter.patch("/purchases/:id", requireAdmin, requirePermission("payments"),
       note,
       ipAddress: getClientIp(req),
     });
+
+    const pTmpl =
+      action === "confirm"
+        ? MESSAGE_TEMPLATES.shopPurchaseConfirmed(row.tier_id, Number(row.nova_granted))
+        : MESSAGE_TEMPLATES.shopPurchaseRejected(row.tier_id, note);
+    notifyUser({
+      userId: row.user_id,
+      category: "payment",
+      title: pTmpl.title,
+      body: pTmpl.body,
+      metadata: { purchaseId: id, action, tierId: row.tier_id },
+      dedupeKey: `purchase_${action}:${id}`,
+    }).catch(() => {});
 
     res.json({ ok: true });
   } catch (err) {
@@ -1042,44 +1078,65 @@ adminRouter.post("/announcements", requireAdmin, requirePermission("announcement
     if (error) throw error;
 
     const botActive = Boolean(getBot());
-    if (needsTelegram) {
+    const wantsInApp = input.sendNow && (input.channel === "in_app" || input.channel === "both");
+    if (needsTelegram || wantsInApp) {
       const announcementId = created.id;
       setImmediate(async () => {
         try {
           const { data: users } = await supabaseAdmin
             .from("users")
-            .select("id, telegram_id, mining_power, created_at, last_seen_at, bot_blocked, notifications_muted")
+            .select(
+              "id, telegram_id, mining_power, created_at, last_seen_at, bot_blocked, bot_deactivated, notifications_muted, notify_announcements"
+            )
             .eq("status", "active");
           const weekAgo = new Date(Date.now() - 7 * 86400_000).toISOString();
           const targets = (users ?? []).filter((u: any) => {
-            if (u.notifications_muted) return false;
+            if (u.notifications_muted || u.notify_announcements === false) return false;
             if (input.audience === "active_miners") return u.last_seen_at >= weekAgo;
             if (input.audience === "high_power") return Number(u.mining_power ?? 0) >= 10_000;
             if (input.audience === "new_users") return u.created_at >= weekAgo;
             return true;
           });
-          const delivery = await broadcastTelegramMessage({
-            announcementId,
-            title: input.title,
-            body: input.body,
-            users: targets,
-          });
-          await supabaseAdmin
-            .from("announcements")
-            .update({
-              status: "sent",
-              sent_count: delivery.sentCount,
-              failed_count: delivery.failedCount,
-              blocked_count: delivery.blockedCount,
-              sent_at: new Date().toISOString(),
-            })
-            .eq("id", announcementId);
+
+          if (wantsInApp) {
+            for (const u of targets) {
+              await createInAppNotification({
+                userId: u.id,
+                category: "announcement",
+                title: input.title,
+                body: input.body,
+                metadata: { announcementId, pinned: input.pinned },
+                dedupeKey: `ann:${announcementId}:${u.id}`,
+              });
+            }
+          }
+
+          if (needsTelegram) {
+            const delivery = await broadcastTelegramMessage({
+              announcementId,
+              title: input.title,
+              body: input.body,
+              users: targets,
+            });
+            await supabaseAdmin
+              .from("announcements")
+              .update({
+                status: "sent",
+                sent_count: delivery.sentCount,
+                failed_count: delivery.failedCount,
+                blocked_count: delivery.blockedCount,
+                sent_at: new Date().toISOString(),
+              })
+              .eq("id", announcementId);
+          }
         } catch (err: any) {
           console.error("[admin] async broadcast failed:", err?.message ?? err);
-          await supabaseAdmin
-            .from("announcements")
-            .update({ status: "failed" })
-            .eq("id", announcementId);
+          if (needsTelegram) {
+            await supabaseAdmin
+              .from("announcements")
+              .update({ status: "failed" })
+              .eq("id", announcementId);
+          }
         }
       });
     }

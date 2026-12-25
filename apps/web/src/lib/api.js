@@ -54,12 +54,22 @@ export const api = {
   transactions: () => request("/me/transactions"),
   withdrawals: () => request("/me/withdrawals"),
   purchases: () => request("/me/purchases"),
-  updatePreferences: (notificationsMuted) =>
-    request("/me/preferences", { method: "PATCH", body: { notificationsMuted } }),
+  updatePreferences: (prefs) =>
+    request("/me/preferences", {
+      method: "PATCH",
+      body: typeof prefs === "boolean" ? { notificationsMuted: prefs } : prefs,
+    }),
   getStreak: () => request("/me/streak"),
   claimStreak: (day) => request(`/me/streak/${day}/claim`, { method: "POST" }),
   getRewardConfig: () => request("/me/config"),
   updateMiningPower: () => request("/me/mining-power", { method: "PATCH", body: {} }),
+
+  notifications: ({ limit = 30, offset = 0, unread = false } = {}) =>
+    request(`/notifications?limit=${limit}&offset=${offset}${unread ? "&unread=true" : ""}`),
+  unreadNotifications: () => request("/notifications/unread-count"),
+  markNotificationRead: (id) =>
+    request(`/notifications/${encodeURIComponent(id)}/read`, { method: "POST" }),
+  markAllNotificationsRead: () => request("/notifications/read-all", { method: "POST" }),
 
   startMining: () => request("/mining/start", { method: "POST" }),
   claimMining: () =>
@@ -68,6 +78,7 @@ export const api = {
 
   spinSlots: () => request("/games/slots/spin", { method: "POST" }),
   rollDice: () => request("/games/dice/roll", { method: "POST" }),
+  gamesHistory: () => request("/games/history"),
 
   swap: (hashes) =>
     request("/swap", { method: "POST", body: { hashes }, idempotencyKey: makeIdempotencyKey("swap") }),

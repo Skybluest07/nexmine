@@ -71,6 +71,9 @@ function createMockSupabase() {
     admin_audit_logs: [],
     announcements: [],
     announcement_deliveries: [],
+    notifications: [],
+    notification_jobs: [],
+    telegram_processed_updates: [],
     ad_events: [],
     app_config: Object.entries(DEFAULT_CONFIG).map(([key, value]) => ({
       key,
@@ -100,7 +103,13 @@ function createMockSupabase() {
       if (copy.gift_claimed === undefined) copy.gift_claimed = false;
       if (!copy.status) copy.status = "active";
       if (copy.notifications_muted === undefined) copy.notifications_muted = false;
+      if (copy.notify_mining_ready === undefined) copy.notify_mining_ready = true;
+      if (copy.notify_referrals === undefined) copy.notify_referrals = true;
+      if (copy.notify_tasks === undefined) copy.notify_tasks = true;
+      if (copy.notify_payments === undefined) copy.notify_payments = true;
+      if (copy.notify_announcements === undefined) copy.notify_announcements = true;
       if (copy.bot_blocked === undefined) copy.bot_blocked = false;
+      if (copy.bot_deactivated === undefined) copy.bot_deactivated = false;
       if (copy.is_premium === undefined) copy.is_premium = false;
       if (!copy.created_at) copy.created_at = now;
       if (!copy.last_seen_at) copy.last_seen_at = now;
@@ -149,6 +158,24 @@ function createMockSupabase() {
       if (copy.active === undefined) copy.active = true;
       if (!copy.created_at) copy.created_at = now;
       if (!copy.updated_at) copy.updated_at = now;
+    } else if (table === "notification_jobs") {
+      if (!copy.id) copy.id = crypto.randomUUID();
+      if (!copy.status) copy.status = "pending";
+      if (!copy.channel) copy.channel = "telegram";
+      if (!copy.category) copy.category = "system";
+      if (copy.attempts === undefined) copy.attempts = 0;
+      if (copy.max_attempts === undefined) copy.max_attempts = 4;
+      if (!copy.next_run_at) copy.next_run_at = now;
+      if (!copy.created_at) copy.created_at = now;
+      if (!copy.updated_at) copy.updated_at = now;
+    } else if (table === "notifications") {
+      if (!copy.id) copy.id = crypto.randomUUID();
+      if (!copy.category) copy.category = "system";
+      if (copy.read_at === undefined) copy.read_at = null;
+      if (!copy.metadata) copy.metadata = {};
+      if (!copy.created_at) copy.created_at = now;
+    } else if (table === "telegram_processed_updates") {
+      if (!copy.processed_at) copy.processed_at = now;
     } else if (!copy.id) {
       copy.id = crypto.randomUUID();
       if (!copy.created_at) copy.created_at = now;
@@ -191,6 +218,7 @@ function createMockSupabase() {
 
   const pkFor = (table: string) => {
     if (table === "app_config" || table === "idempotency_keys") return "key";
+    if (table === "telegram_processed_updates") return "update_id";
     return "id";
   };
 
@@ -245,6 +273,26 @@ function createMockSupabase() {
       }
       if (item.email && rows.some((r) => String(r.email).toLowerCase() === String(item.email).toLowerCase())) {
         return "Email already registered";
+      }
+    }
+    if (table === "notifications" && item.dedupe_key) {
+      if (rows.some((r) => r.user_id === item.user_id && r.dedupe_key === item.dedupe_key)) {
+        return "Duplicate notification";
+      }
+    }
+    if (table === "notification_jobs" && item.dedupe_key) {
+      if (rows.some((r) => r.dedupe_key === item.dedupe_key)) {
+        return "Duplicate notification job";
+      }
+    }
+    if (table === "announcement_deliveries" && item.announcement_id && item.user_id) {
+      if (rows.some((r) => r.announcement_id === item.announcement_id && r.user_id === item.user_id)) {
+        return "Duplicate announcement delivery";
+      }
+    }
+    if (table === "telegram_processed_updates" && item.update_id !== undefined) {
+      if (rows.some((r) => r.update_id === item.update_id)) {
+        return "Duplicate Telegram update";
       }
     }
     if (table === "users" && item.telegram_id !== undefined) {

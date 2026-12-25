@@ -4,6 +4,7 @@ import { supabaseAdmin } from "../lib/supabase.js";
 import { REFERRAL_MILESTONES, WITHDRAW } from "@novamine/shared";
 import { getPlatformConfig } from "../services/configService.js";
 import { recordLedger } from "../services/ledger.js";
+import { MESSAGE_TEMPLATES, notifyUser } from "../services/notifications.js";
 
 export const referralsRouter = Router();
 
@@ -93,6 +94,16 @@ referralsRouter.post("/milestones/:count/claim", requireAuth, async (req, res, n
       idempotencyKey: `milestone:${userId}:${count}`,
       description: `Referral milestone (${count} active friends)`,
     });
+
+    const tmpl = MESSAGE_TEMPLATES.referralMilestone(count, milestone.reward);
+    notifyUser({
+      userId,
+      category: "referral",
+      title: tmpl.title,
+      body: tmpl.body,
+      metadata: { milestone: count, reward: milestone.reward },
+      dedupeKey: `ref_milestone:${userId}:${count}`,
+    }).catch(() => {});
 
     res.json({ ok: true, nova_awarded: milestone.reward, new_nova: newNova });
   } catch (err) {

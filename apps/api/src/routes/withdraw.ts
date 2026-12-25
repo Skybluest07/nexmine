@@ -5,6 +5,7 @@ import { supabaseAdmin } from "../lib/supabase.js";
 import { WITHDRAW } from "@novamine/shared";
 import { getPlatformConfig } from "../services/configService.js";
 import { checkIdempotency, recordLedger, storeIdempotency } from "../services/ledger.js";
+import { MESSAGE_TEMPLATES, notifyUser } from "../services/notifications.js";
 
 export const withdrawRouter = Router();
 
@@ -92,6 +93,15 @@ withdrawRouter.post("/", requireAuth, async (req, res, next) => {
       newTonBalance,
       note: "Manual admin payout review — not automated on-chain.",
     };
+    const tmpl = MESSAGE_TEMPLATES.withdrawalPending(amount, walletAddress);
+    notifyUser({
+      userId,
+      category: "payment",
+      title: tmpl.title,
+      body: tmpl.body,
+      metadata: { withdrawalId, amountTon: amount, status: "pending" },
+      dedupeKey: `wd_pending:${withdrawalId}`,
+    }).catch(() => {});
     await storeIdempotency(idemKey, userId, "withdraw", 200, body);
     res.json(body);
   } catch (err) {

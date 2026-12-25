@@ -6,6 +6,7 @@ import { MINING, SHOP, miningPowerFromNova } from "@novamine/shared";
 import { getPlatformConfig } from "../services/configService.js";
 import { verifyTonIncomingPayment } from "../services/tonVerify.js";
 import { recordActivity, recordLedger } from "../services/ledger.js";
+import { MESSAGE_TEMPLATES, notifyUser } from "../services/notifications.js";
 import { config } from "../config.js";
 
 export const shopRouter = Router();
@@ -162,10 +163,23 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
       const nextNovaEst = Number(user?.nova ?? 0) + Number(tier.novaPower);
       const nextBasePower = Math.max(Number(user?.base_mining_power ?? 1000), miningPowerFromNova(nextNovaEst));
       const nextPurchasedEst = Number(user?.purchased_mining_power ?? 0) + Number(tier.novaPower);
-      const dailyRate = MINING.hashesPerSession(
+      const { data: activeTiers } = await supabaseAdmin
+        .from("shop_tiers")
+        .select("id, label, nova_power, price_ton, daily_ton, month_ton")
+        .eq("active", true);
+      const tierList = (activeTiers ?? []).map((t: any) => ({
+        id: t.id,
+        label: t.label,
+        novaPower: Number(t.nova_power),
+        priceTon: Number(t.price_ton),
+        dailyTon: Number(t.daily_ton ?? 0),
+        monthTon: Number(t.month_ton ?? 0),
+      }));
+      const nextDailyHashes = MINING.hashesPerDay(
         { basePower: nextBasePower, purchasedPower: nextPurchasedEst, bonusPower: Number(user?.bonus_mining_power ?? 0) },
         mult,
-        swapRate
+        swapRate,
+        tierList.length > 0 ? tierList : undefined
       );
 
       const { data: confirmed, error: confErr } = await supabaseAdmin.rpc("atomic_confirm_shop_purchase", {
@@ -174,7 +188,7 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
         p_verification_status: "verified",
         p_note: verification.note,
         p_base_power: nextBasePower,
-        p_daily_rate: dailyRate,
+        p_daily_rate: nextDailyHashes,
       });
 
       if (!confErr && confirmed && confirmed[0]) {
@@ -191,7 +205,26 @@ shopRouter.post("/buy", requireAuth, async (req, res, next) => {
           description: `Verified purchase: ${tier.label}`,
         });
         await recordActivity(userId, "buy", { label: tier.label, ton: tier.priceTon });
+        const tmpl = MESSAGE_TEMPLATES.shopPurchaseConfirmed(tier.label, Number(tier.novaPower));
+        notifyUser({
+          userId,
+          category: "payment",
+          title: tmpl.title,
+          body: tmpl.body,
+          metadata: { purchaseId: purchase.id, tierId: tier.id, status: "confirmed" },
+          dedupeKey: `purchase_confirmed:${purchase.id}`,
+        }).catch(() => {});
       }
+    } else if (finalStatus === "pending") {
+      const tmpl = MESSAGE_TEMPLATES.shopPurchaseSubmitted(tier.label, Number(tier.priceTon));
+      notifyUser({
+        userId,
+        category: "payment",
+        title: tmpl.title,
+        body: tmpl.body,
+        metadata: { purchaseId: purchase.id, tierId: tier.id, status: "pending" },
+        dedupeKey: `purchase_pending:${purchase.id}`,
+      }).catch(() => {});
     }
 
     res.json({

@@ -12,15 +12,81 @@ export interface PowerBreakdown {
   bonusPower?: number;
 }
 
+export interface MiningMetrics {
+  power: { basePower: number; purchasedPower: number; bonusPower: number; totalPower: number };
+  multiplier: number;
+  swapRate: number;
+  sessionHours: number;
+  hashesPerHour: number;
+  hashesPerSession: number;
+  hashesPerDay: number;
+  tonPerHour: number;
+  tonPerSession: number;
+  tonPerDay: number;
+  tonPerMonth: number;
+}
+
+export interface SessionProgress {
+  active: boolean;
+  claimable: boolean;
+  progress: number;
+  elapsedMs: number;
+  remainingMs: number;
+  durationMs: number;
+  accruedHashes: number;
+  claimableHashes: number;
+}
+
 export declare const MINING: {
+  DEFAULT_SESSION_HOURS: number;
   SESSION_DURATION_MS: number;
   DEFAULT_POWER: number;
   NOVA_PER_CLAIM: number;
   BASE_RATES: Record<number, number>;
+  sanitizeSessionHours(hours: number | null | undefined): number;
+  round(value: number, decimals?: number): number;
   baseHashesPerSession(basePower: number, multiplier?: number): number;
   purchasedBonusDailyTon(purchasedPower: number, tierList?: Array<Record<string, any>>): number;
-  hashesPerSession(powerOrBreakdown: number | PowerBreakdown, multiplier?: number, rate?: number): number;
-  dailyTon(powerOrBreakdown: number | PowerBreakdown, rate?: number, multiplier?: number): number;
+  normalizePowerBreakdown(powerOrBreakdown: number | PowerBreakdown): {
+    basePower: number;
+    purchasedPower: number;
+    bonusPower: number;
+    totalPower: number;
+  };
+  hashesPerDay(
+    powerOrBreakdown: number | PowerBreakdown,
+    multiplier?: number,
+    rate?: number,
+    tierList?: Array<Record<string, any>>
+  ): number;
+  hashesPerSession(
+    powerOrBreakdown: number | PowerBreakdown,
+    multiplier?: number,
+    rate?: number,
+    sessionHours?: number,
+    tierList?: Array<Record<string, any>>
+  ): number;
+  calculateMiningMetrics(input?: {
+    basePower?: number;
+    purchasedPower?: number;
+    bonusPower?: number;
+    multiplier?: number;
+    swapRate?: number;
+    sessionHours?: number;
+    tierList?: Array<Record<string, any>>;
+  }): MiningMetrics;
+  computeSessionProgress(input?: {
+    startedAt?: string | Date | null;
+    claimReadyAt?: string | Date | null;
+    targetHashes?: number;
+    nowMs?: number;
+  }): SessionProgress;
+  dailyTon(
+    powerOrBreakdown: number | PowerBreakdown,
+    rate?: number,
+    multiplier?: number,
+    tierList?: Array<Record<string, any>>
+  ): number;
   totalPower(basePower: number, purchasedPower?: number, bonusPower?: number): number;
 };
 
@@ -59,7 +125,7 @@ export declare const SLOTS: {
   TWO_MATCH_REWARD: number;
   COOLDOWN_MIN_SEC: number;
   COOLDOWN_MAX_SEC: number;
-  rollOutcome(): { reels: string[]; reward: number };
+  rollOutcome(rng?: () => number): { reels: string[]; reward: number };
 };
 
 export declare const DICE: {

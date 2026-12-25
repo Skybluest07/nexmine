@@ -2,10 +2,25 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { TonConnectButton, useTonAddress, useTonConnectUI } from "@tonconnect/ui-react";
 import { DICE, MINING, SLOTS, tierFromNova } from "@novamine/shared";
 import { api, setApiToken } from "./lib/api.js";
+import {
+  isHapticsEnabled,
+  isSoundEnabled,
+  playSound,
+  setHapticsEnabled,
+  setSoundEnabled,
+  triggerHaptic,
+} from "./lib/audio.js";
 import { getInitData, getTelegramUser } from "./lib/telegram.js";
 import { buildTextCommentPayload, isValidTonAddress } from "./lib/ton.js";
 import { DiceFace, Icon } from "./components/Icons.jsx";
-import { GiftPopup, StreakPopup, SwapModal, WithdrawModal } from "./components/Popups.jsx";
+import {
+  GiftPopup,
+  NotificationsSheet,
+  SettingsSheet,
+  StreakPopup,
+  SwapModal,
+  WithdrawModal,
+} from "./components/Popups.jsx";
 
 const EMBLEM = `${import.meta.env.BASE_URL}images/nexmine-emblem.jpg`;
 
@@ -104,12 +119,32 @@ function describeActivity(item) {
     case "invite":
       return `👥 New miner joined: ${label}`;
     case "slot":
+    case "spin":
       return `🎰 ${label} won ${Number(p.reward ?? 0)} NXP on Slots`;
     case "dice":
       return `🎲 ${label} rolled a ${p.value ?? "?"} (+${Number(p.reward ?? 0)} NXP)`;
     default:
       return `✨ ${label} earned rewards`;
   }
+}
+
+function statusPillClass(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "confirmed" || s === "verified" || s === "sent" || s === "active" || s === "completed" || s === "ready") {
+    return "ok";
+  }
+  if (s === "pending" || s === "pending_verification" || s === "manual_approved") return "warn";
+  if (s === "rejected" || s === "failed" || s === "banned" || s === "suspended") return "err";
+  if (s === "unconfigured" || s === "unavailable") return "pending";
+  return "info";
+}
+
+function taskStatusLabel(task) {
+  const s = task?.status || (task?.done ?? task?.completed ? "completed" : "ready");
+  if (s === "completed") return "Completed";
+  if (s === "pending_verification") return "Pending Verification";
+  if (s === "unavailable") return "Unavailable";
+  return "Ready";
 }
 
 function getSlotEmoji(sym) {
@@ -145,6 +180,7 @@ export default function App() {
   const [historyData, setHistoryData] = useState({
     ledger: [],
     mining: [],
+    games: [],
     withdrawals: [],
     purchases: [],
   });
@@ -153,11 +189,27 @@ export default function App() {
   const [showStreak, setShowStreak] = useState(false);
   const [showSwap, setShowSwap] = useState(false);
   const [showWithdraw, setShowWithdraw] = useState(false);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+
+  const [notifications, setNotifications] = useState([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifsLoading, setNotifsLoading] = useState(false);
+  const [savingPref, setSavingPref] = useState(false);
+
+  const [soundEnabled, setSoundEnabledState] = useState(() => isSoundEnabled());
+  const [hapticsEnabled, setHapticsEnabledState] = useState(() => isHapticsEnabled());
 
   const [busyAction, setBusyAction] = useState("");
   const [toastMsg, setToastMsg] = useState(null);
   const toastTimer = useRef(null);
   const [nowMs, setNowMs] = useState(Date.now());
+  const serverOffsetRef = useRef(0);
+  const lastSyncRef = useRef(0);
+  const [pageHidden, setPageHidden] = useState(
+    () => (typeof document !== "undefined" ? document.hidden : false)
+  );
+  const [claimBurstKey, setClaimBurstKey] = useState(0);
 
   // Slots & Dice local UI animation states
   const [reels, setReels] = useState(["N", "X", "M"]);
@@ -177,11 +229,7 @@ export default function App() {
   }, []);
 
   const haptic = useCallback((type = "light") => {
-    try {
-      window.Telegram?.WebApp?.HapticFeedback?.impactOccurred?.(type);
-    } catch {
-      // optional haptic
-    }
+    triggerHaptic(type);
   }, []);
 
   const loadCore = useCallback(async () => {
@@ -191,12 +239,32 @@ export default function App() {
       api.leaderboard().catch(() => ({ top: [] })),
       api.activity().catch(() => ({ items: [] })),
     ]);
+    if (meRes?.serverTime) {
+      serverOffsetRef.current = Number(meRes.serverTime) - Date.now();
+    }
+    lastSyncRef.current = Date.now();
     setMe(meRes);
     setShopData(shopRes);
     setLeaderboard(lbRes?.top ?? []);
     setActivity(actRes?.items ?? []);
+    if (typeof meRes?.unreadNotifications === "number") {
+      setUnreadCount(meRes.unreadNotifications);
+    }
     if (meRes?.dice?.todayValue) setDiceVal(Number(meRes.dice.todayValue));
     return meRes;
+  }, []);
+
+  const loadNotifications = useCallback(async () => {
+    setNotifsLoading(true);
+    try {
+      const res = await api.notifications({ limit: 40, offset: 0 });
+      setNotifications(res?.notifications ?? res?.items ?? []);
+      if (typeof res?.unreadCount === "number") setUnreadCount(res.unreadCount);
+    } catch {
+      // silent
+    } finally {
+      setNotifsLoading(false);
+    }
   }, []);
 
   const loadReferrals = useCallback(async () => {
@@ -220,15 +288,17 @@ export default function App() {
 
   const loadHistory = useCallback(async () => {
     try {
-      const [txRes, mRes, wRes, pRes] = await Promise.all([
+      const [txRes, mRes, gRes, wRes, pRes] = await Promise.all([
         api.transactions(),
         api.miningHistory(),
+        api.gamesHistory().catch(() => ({ items: [] })),
         api.withdrawals(),
         api.purchases(),
       ]);
       setHistoryData({
         ledger: txRes?.transactions ?? [],
         mining: mRes?.sessions ?? [],
+        games: gRes?.history ?? gRes?.items ?? [],
         withdrawals: wRes?.withdrawals ?? [],
         purchases: pRes?.purchases ?? [],
       });
@@ -306,11 +376,70 @@ export default function App() {
     };
   }, [loadCore]);
 
-  // 1s live clock tick for countdowns & real-time hash counter
+  // 1s live clock tick (paused while tab is hidden to save battery)
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    if (pageHidden) return;
+    setNowMs(Date.now() + serverOffsetRef.current);
+    const id = setInterval(() => setNowMs(Date.now() + serverOffsetRef.current), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [pageHidden]);
+
+  // Synchronize state cleanly when returning to tab, regaining focus, or coming back online
+  useEffect(() => {
+    const syncIfStale = () => {
+      if (bootState !== "ready") return;
+      if (Date.now() - lastSyncRef.current < 8000) return;
+      loadCore().catch(() => {});
+    };
+    const onVisibility = () => {
+      const hidden = document.hidden;
+      setPageHidden(hidden);
+      if (!hidden) {
+        setNowMs(Date.now() + serverOffsetRef.current);
+        syncIfStale();
+      }
+    };
+    const onOnline = () => {
+      toast("Back online — syncing account...", "ok");
+      syncIfStale();
+    };
+    const onFocus = () => syncIfStale();
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [bootState, loadCore, toast]);
+
+  // Telegram WebApp BackButton integration
+  useEffect(() => {
+    const bb = window.Telegram?.WebApp?.BackButton;
+    if (!bb) return;
+    const anyModal = showGift || showStreak || showSwap || showWithdraw || showNotifications || showSettings;
+    const shouldShow = anyModal || tab !== "home";
+    const handleBack = () => {
+      if (showSettings) return setShowSettings(false);
+      if (showNotifications) return setShowNotifications(false);
+      if (showWithdraw) return setShowWithdraw(false);
+      if (showSwap) return setShowSwap(false);
+      if (showStreak) return setShowStreak(false);
+      if (showGift) return setShowGift(false);
+      if (tab !== "home") setTab("home");
+    };
+    if (shouldShow) {
+      bb.show?.();
+      bb.onClick?.(handleBack);
+    } else {
+      bb.hide?.();
+    }
+    return () => {
+      bb.offClick?.(handleBack);
+    };
+  }, [tab, showGift, showStreak, showSwap, showWithdraw, showNotifications, showSettings]);
 
   // Load tab data lazily on switch
   useEffect(() => {
@@ -340,45 +469,58 @@ export default function App() {
 
   const powerInfo = useMemo(() => powerBreakdownFromUser(user), [user]);
   const tier = useMemo(() => tierFromNova(user?.nova ?? 0), [user?.nova]);
-  const hashesPerSession = useMemo(
-    () =>
-      MINING.hashesPerSession(
-        {
-          basePower: powerInfo.basePower,
-          purchasedPower: powerInfo.purchasedPower,
-          bonusPower: powerInfo.bonusPower,
-        },
-        multiplier,
-        swapRate
-      ),
-    [powerInfo, multiplier, swapRate]
-  );
+  const miningMetrics = useMemo(() => {
+    if (me?.miningMetrics) return me.miningMetrics;
+    return MINING.calculateMiningMetrics({
+      basePower: powerInfo.basePower,
+      purchasedPower: powerInfo.purchasedPower,
+      bonusPower: powerInfo.bonusPower,
+      multiplier,
+      swapRate,
+      sessionHours,
+      tierList: shopData?.tiers?.length ? shopData.tiers : undefined,
+    });
+  }, [me?.miningMetrics, powerInfo, multiplier, swapRate, sessionHours, shopData?.tiers]);
 
-  const tonPerDay = +(hashesPerSession * swapRate).toFixed(5);
-  const tonPerHour = +(tonPerDay / 24).toFixed(6);
-  const tonPerMonth = +(tonPerDay * 30).toFixed(4);
+  const hashesPerDay = Number(miningMetrics.hashesPerDay ?? 0);
+  const hashesPerSession = Number(miningMetrics.hashesPerSession ?? hashesPerDay);
+  const tonPerDay = Number(miningMetrics.tonPerDay ?? +(hashesPerDay * swapRate).toFixed(5));
+  const tonPerHour = Number(miningMetrics.tonPerHour ?? +(tonPerDay / 24).toFixed(6));
+  const tonPerMonth = Number(miningMetrics.tonPerMonth ?? +(tonPerDay * 30).toFixed(4));
   const estTonBalance = +(Number(user?.ton_balance ?? 0) + Number(user?.hashes ?? 0) * swapRate).toFixed(5);
 
-  // Live mining session progress & real-time ticking hash counter
+  // Live mining session progress & real-time ticking hash counter anchored to server timestamps + snapshot
   const miningTiming = useMemo(() => {
     if (!mining?.startedAt || !mining?.claimReadyAt) {
-      return { active: false, claimable: false, progress: 0, remainingMs: 0, liveHashes: 0 };
+      return {
+        active: false,
+        claimable: false,
+        progress: 0,
+        remainingMs: 0,
+        liveHashes: 0,
+        sessionTargetHashes: hashesPerSession,
+        sessionHoursSnap: sessionHours,
+        etaIso: null,
+      };
     }
-    const startMs = new Date(mining.startedAt).getTime();
-    const endMs = new Date(mining.claimReadyAt).getTime();
-    const durationMs = Math.max(1000, endMs - startMs);
-    const elapsedMs = Math.min(durationMs, Math.max(0, nowMs - startMs));
-    const remainingMs = Math.max(0, endMs - nowMs);
-    const progress = elapsedMs / durationMs;
-    const liveHashes = +(hashesPerSession * progress).toFixed(8);
+    const targetHashes = Number(mining.estimatedHashes ?? hashesPerSession);
+    const prog = MINING.computeSessionProgress({
+      startedAt: mining.startedAt,
+      claimReadyAt: mining.claimReadyAt,
+      targetHashes,
+      nowMs,
+    });
     return {
       active: true,
-      claimable: remainingMs === 0,
-      progress,
-      remainingMs,
-      liveHashes,
+      claimable: prog.claimable,
+      progress: prog.progress,
+      remainingMs: prog.remainingMs,
+      liveHashes: prog.accruedHashes,
+      sessionTargetHashes: targetHashes,
+      sessionHoursSnap: Number(mining.sessionHours ?? sessionHours),
+      etaIso: mining.claimReadyAt,
     };
-  }, [mining, nowMs, hashesPerSession]);
+  }, [mining, nowMs, hashesPerSession, sessionHours]);
 
   const slotNextMs = me?.slots?.nextAvailableAt ? new Date(me.slots.nextAvailableAt).getTime() : 0;
   const slotCooldownMs = Math.max(0, slotNextMs - nowMs);
@@ -394,9 +536,13 @@ export default function App() {
     setBusyAction("mine");
     try {
       await api.startMining();
+      playSound("mineStart");
+      haptic("success");
       toast("Mining session started!", "ok");
       await loadCore();
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setBusyAction("");
@@ -410,9 +556,19 @@ export default function App() {
       const res = await api.claimMining();
       const earnedH = Number(res.hashesEarned ?? res.hashes_earned ?? 0);
       const earnedN = Number(res.novaEarned ?? res.nova_earned ?? 0);
-      toast(`Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP!`, "gold");
+      setClaimBurstKey((k) => k + 1);
+      playSound(res.rankUp ? "achievement" : "mineClaim");
+      haptic("success");
+      toast(
+        res.rankUp
+          ? `Rank up: ${res.rankUp.label}! Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP`
+          : `Claimed +${earnedH.toFixed(6)} H & +${earnedN} NXP!`,
+        "gold"
+      );
       await loadCore();
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setBusyAction("");
@@ -420,25 +576,45 @@ export default function App() {
   }
 
   async function handleSwap(amountHashes) {
-    const res = await api.swap(amountHashes);
-    const tonOut = Number(res.tonReceived ?? res.ton_out ?? 0);
-    toast(`Swapped for +${tonOut.toFixed(6)} TON!`, "ok");
-    await loadCore();
+    try {
+      const res = await api.swap(amountHashes);
+      const tonOut = Number(res.tonReceived ?? res.ton_out ?? 0);
+      playSound("swap");
+      haptic("success");
+      toast(`Swapped for +${tonOut.toFixed(6)} TON!`, "ok");
+      await loadCore();
+    } catch (err) {
+      playSound("error");
+      haptic("error");
+      throw err;
+    }
   }
 
   async function handleWithdraw(amount, walletAddress) {
-    await api.requestWithdraw(amount, walletAddress);
-    toast("Withdrawal request submitted for admin review.", "gold");
-    await Promise.all([loadCore(), loadHistory()]);
+    try {
+      await api.requestWithdraw(amount, walletAddress);
+      playSound("reward");
+      haptic("success");
+      toast("Withdrawal request submitted for admin review.", "gold");
+      await Promise.all([loadCore(), loadHistory()]);
+    } catch (err) {
+      playSound("error");
+      haptic("error");
+      throw err;
+    }
   }
 
   async function handleClaimGift() {
     await api.claimGift();
+    playSound("achievement");
+    haptic("success");
     await loadCore();
   }
 
   async function handleClaimStreak(day) {
     const res = await api.claimStreak(day);
+    playSound("reward");
+    haptic("success");
     const updated = await api.getStreak().catch(() => streak);
     setStreak(updated);
     await loadCore();
@@ -448,6 +624,7 @@ export default function App() {
   async function handleSpinSlots() {
     if (spinning || slotCooldownMs > 0) return;
     haptic("medium");
+    playSound("slotSpin");
     setSpinning(true);
     setLastSlotWin(null);
     const ticker = setInterval(() => {
@@ -463,15 +640,21 @@ export default function App() {
       await new Promise((r) => setTimeout(r, 950));
       clearInterval(ticker);
       setReels(res.reels ?? ["N", "X", "M"]);
-      setLastSlotWin(Number(res.reward ?? 0));
-      if (Number(res.reward ?? 0) > 0) {
-        toast(`Slots win: +${res.reward} NXP!`, "gold");
+      const won = Number(res.reward ?? 0);
+      setLastSlotWin(won);
+      if (won > 0) {
+        playSound("slotWin");
+        haptic("success");
+        toast(`Slots win: +${won} NXP!`, "gold");
       } else {
+        playSound("slotLose");
         toast("No match this spin. Try again after cooldown!", "ok");
       }
       await loadCore();
     } catch (err) {
       clearInterval(ticker);
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setSpinning(false);
@@ -481,6 +664,7 @@ export default function App() {
   async function handleRollDice() {
     if (rolling || me?.dice?.todayRolled) return;
     haptic("medium");
+    playSound("diceRoll");
     setRolling(true);
     setLastDiceWin(null);
     try {
@@ -488,24 +672,42 @@ export default function App() {
       await new Promise((r) => setTimeout(r, 900));
       setDiceVal(Number(res.value ?? 6));
       setLastDiceWin(Number(res.reward ?? 0));
+      playSound("reward");
+      haptic("success");
       toast(`Rolled ${res.value}! +${res.reward} NXP`, "gold");
       await loadCore();
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setRolling(false);
     }
   }
 
-  async function handleTaskClick(t) {
-    if (t.url) safeOpenUrl(t.url);
+  async function handleTaskClick(t, openOnly = false) {
+    if (openOnly && t.url) {
+      haptic("light");
+      safeOpenUrl(t.url);
+      return;
+    }
+    if (!t.requiresVerification && t.url) safeOpenUrl(t.url);
     if (t.done ?? t.completed) return;
+    if (t.status === "pending_verification" || t.status === "unavailable") {
+      toast(t.statusReason || "Task verification is currently unavailable.", "err");
+      playSound("error");
+      return;
+    }
     setBusyAction(`task:${t.id}`);
     try {
       const res = await api.claimTask(t.id);
+      playSound("taskComplete");
+      haptic("success");
       toast(`Task completed: +${res.reward ?? t.reward} NXP!`, "gold");
       await Promise.all([loadTasks(), loadCore()]);
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setBusyAction("");
@@ -516,9 +718,13 @@ export default function App() {
     setBusyAction(`ms:${count}`);
     try {
       const res = await api.claimMilestone(count);
+      playSound("referral");
+      haptic("success");
       toast(`Milestone claimed: +${res.nova_awarded} NXP!`, "gold");
       await Promise.all([loadReferrals(), loadCore()]);
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setBusyAction("");
@@ -528,6 +734,7 @@ export default function App() {
   async function handleBuyTier(tierItem) {
     const dest = shopData?.walletAddress || shopData?.tonWalletAddress;
     if (!dest || !isValidTonAddress(dest)) {
+      playSound("error");
       toast("Platform TON wallet is not configured yet.", "err");
       return;
     }
@@ -556,6 +763,8 @@ export default function App() {
         ],
       });
       const res = await api.buyShopTier(tierItem.id, tx.boc);
+      playSound("purchase");
+      haptic("success");
       toast(
         res.status === "confirmed"
           ? `Upgrade activated! +${fmtNum(tierItem.novaPower)} Power`
@@ -564,6 +773,8 @@ export default function App() {
       );
       await loadCore();
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err?.message || "Transaction cancelled or failed.", "err");
     } finally {
       setBusyAction("");
@@ -573,12 +784,15 @@ export default function App() {
   async function handleManualTxSubmit(tierItem) {
     const txHash = String(manualTxByTier[tierItem.id] || "").trim();
     if (txHash.length < 16) {
+      playSound("error");
       toast("Paste a valid TON transaction hash.", "err");
       return;
     }
     setBusyAction(`manual:${tierItem.id}`);
     try {
       const res = await api.buyShopTier(tierItem.id, txHash);
+      playSound("purchase");
+      haptic("success");
       toast(
         res.status === "confirmed"
           ? `Verified! +${fmtNum(tierItem.novaPower)} Power`
@@ -588,18 +802,88 @@ export default function App() {
       setManualTxByTier((prev) => ({ ...prev, [tierItem.id]: "" }));
       await loadCore();
     } catch (err) {
+      playSound("error");
+      haptic("error");
       toast(err.message, "err");
     } finally {
       setBusyAction("");
     }
   }
 
-  async function handleToggleMute() {
-    const nextMuted = !user?.notifications_muted;
+  async function handleUpdatePreferences(patch) {
+    setSavingPref(true);
     try {
-      await api.updatePreferences(nextMuted);
-      setMe((prev) => (prev ? { ...prev, user: { ...prev.user, notifications_muted: nextMuted } } : prev));
-      toast(nextMuted ? "Broadcast notifications muted." : "Broadcast notifications enabled.", "ok");
+      const res = await api.updatePreferences(patch);
+      const updatedPrefs = res?.preferences ?? {};
+      setMe((prev) =>
+        prev
+          ? {
+              ...prev,
+              user: {
+                ...prev.user,
+                notifications_muted:
+                  updatedPrefs.notificationsMuted ?? (patch.notificationsMuted ?? prev.user.notifications_muted),
+                notify_mining_ready:
+                  updatedPrefs.notifyMiningReady ?? (patch.notifyMiningReady ?? prev.user.notify_mining_ready),
+                notify_referrals:
+                  updatedPrefs.notifyReferrals ?? (patch.notifyReferrals ?? prev.user.notify_referrals),
+                notify_tasks: updatedPrefs.notifyTasks ?? (patch.notifyTasks ?? prev.user.notify_tasks),
+                notify_payments:
+                  updatedPrefs.notifyPayments ?? (patch.notifyPayments ?? prev.user.notify_payments),
+                notify_announcements:
+                  updatedPrefs.notifyAnnouncements ?? (patch.notifyAnnouncements ?? prev.user.notify_announcements),
+              },
+            }
+          : prev
+      );
+      toast("Preferences saved.", "ok");
+    } catch (err) {
+      playSound("error");
+      toast(err.message, "err");
+    } finally {
+      setSavingPref(false);
+    }
+  }
+
+  function handleToggleSound(next) {
+    const val = setSoundEnabled(next);
+    setSoundEnabledState(val);
+    if (val) playSound("tap", { force: true });
+    toast(val ? "Sound effects enabled." : "Sound effects muted.", "ok");
+  }
+
+  function handleToggleHaptics(next) {
+    const val = setHapticsEnabled(next);
+    setHapticsEnabledState(val);
+    if (val) triggerHaptic("selection");
+    toast(val ? "Vibration enabled." : "Vibration disabled.", "ok");
+  }
+
+  async function handleOpenNotifications() {
+    haptic("light");
+    setShowNotifications(true);
+    await loadNotifications();
+  }
+
+  async function handleMarkNotificationRead(id) {
+    try {
+      await api.markNotificationRead(id);
+      setNotifications((prev) =>
+        prev.map((n) => (n.id === id && !n.read_at ? { ...n, read_at: new Date().toISOString() } : n))
+      );
+      setUnreadCount((c) => Math.max(0, c - 1));
+    } catch {
+      // silent
+    }
+  }
+
+  async function handleMarkAllNotificationsRead() {
+    try {
+      await api.markAllNotificationsRead();
+      const nowIso = new Date().toISOString();
+      setNotifications((prev) => prev.map((n) => (n.read_at ? n : { ...n, read_at: nowIso })));
+      setUnreadCount(0);
+      toast("All notifications marked read.", "ok");
     } catch (err) {
       toast(err.message, "err");
     }
@@ -666,7 +950,7 @@ export default function App() {
   const tickerItems = leaderboard.slice(0, 12);
 
   return (
-    <div className="nm-outer">
+    <div className={`nm-outer ${pageHidden ? "nm-paused" : ""}`}>
       <div className="nm-shell">
         <div className="nm-grid-bg" />
         <div className="nm-scanline" />
@@ -691,14 +975,22 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={`nm-icon-btn ${tab === "tasks" && tasksSub === "history" ? "active" : ""}`}
-              aria-label="Account & History"
-              onClick={() => {
-                setTab("tasks");
-                setTasksSub("history");
-              }}
+              className={`nm-icon-btn ${showNotifications ? "active" : ""}`}
+              aria-label={`Notifications${unreadCount > 0 ? ` (${unreadCount} unread)` : ""}`}
+              onClick={handleOpenNotifications}
             >
-              <Icon name="history" size={16} />
+              <Icon name="bell" size={16} />
+              {unreadCount > 0 && (
+                <span className="nm-badge-dot">{unreadCount > 99 ? "99+" : unreadCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              className={`nm-icon-btn ${showSettings ? "active" : ""}`}
+              aria-label="Settings"
+              onClick={() => setShowSettings(true)}
+            >
+              <Icon name="settings" size={15} />
             </button>
           </div>
         </header>
@@ -744,7 +1036,7 @@ export default function App() {
                 </div>
               )}
 
-              {/* 270px Rotating Circular NEX Mining Core */}
+              {/* 270px Rotating Circular NEX Mining Core with SVG Progress Ring */}
               <div className="nm-core-wrap">
                 <div className="nm-core-outer">
                   <div
@@ -752,6 +1044,28 @@ export default function App() {
                       miningTiming.claimable ? "claimable" : miningTiming.active ? "" : "idle"
                     }`}
                   />
+                  <svg className="nm-core-progress-svg" viewBox="0 0 278 278" aria-hidden="true">
+                    <circle className="nm-core-progress-track" cx="139" cy="139" r="134" />
+                    <circle
+                      className="nm-core-progress-arc"
+                      cx="139"
+                      cy="139"
+                      r="134"
+                      stroke={miningTiming.claimable ? "#f5c842" : miningTiming.active ? "#39ff8a" : "rgba(255,255,255,0.14)"}
+                      strokeDasharray={2 * Math.PI * 134}
+                      strokeDashoffset={
+                        2 * Math.PI * 134 * (1 - (miningTiming.active ? miningTiming.progress : 0))
+                      }
+                    />
+                  </svg>
+                  {miningTiming.active && !pageHidden && (
+                    <>
+                      <span className="nm-core-particle" aria-hidden="true" />
+                      <span className="nm-core-particle p2" aria-hidden="true" />
+                      <span className="nm-core-particle p3" aria-hidden="true" />
+                    </>
+                  )}
+                  {claimBurstKey > 0 && <span key={claimBurstKey} className="nm-claim-burst" aria-hidden="true" />}
                   <div className="nm-core-ring-mask" />
                   <div className="nm-core-pulse-ring" />
                   <div className="nm-core-inner">
@@ -760,7 +1074,7 @@ export default function App() {
                       <span>{tier.label}</span>
                     </div>
                     <div className="nm-dim" style={{ fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase" }}>
-                      TON Balance
+                      Wallet TON
                     </div>
                     <div className="nm-core-ton">{Number(user?.ton_balance ?? 0).toFixed(5)}</div>
                     <div className="nm-core-rate">
@@ -772,8 +1086,10 @@ export default function App() {
                         <strong className="nm-gold">{fmtNum(powerInfo.total)}</strong>
                       </div>
                       <div>
-                        <span>Referrals</span>
-                        <strong className="nm-green">{qualifiedFriends} / {requiredRefs}</strong>
+                        <span>Progress</span>
+                        <strong className={miningTiming.claimable ? "nm-gold" : "nm-green"}>
+                          {miningTiming.active ? `${Math.round(miningTiming.progress * 100)}%` : "Idle"}
+                        </strong>
                       </div>
                     </div>
                   </div>
@@ -829,34 +1145,46 @@ export default function App() {
                 </div>
               </div>
 
-              {/* HASHES MINED Card + Live Counter + Start/Claim + Swap */}
+              {/* HASHES MINED Card — clear distinction between Wallet, Active Session, and Claimable */}
               <div className="nm-card nm-card-green">
-                <div className="nm-row" style={{ marginBottom: 6 }}>
+                <div className="nm-row" style={{ marginBottom: 8 }}>
                   <span className="nm-card-title" style={{ margin: 0, color: "var(--green)" }}>
-                    Hashes Mined
+                    Mining Status
                   </span>
-                  <span className="nm-mono nm-gold" style={{ fontSize: 11.5 }}>
+                  <span className={`nm-status-pill ${miningTiming.claimable ? "warn" : miningTiming.active ? "ok" : "pending"}`}>
                     {miningTiming.active
                       ? miningTiming.claimable
-                        ? "READY TO CLAIM"
-                        : fmtCountdown(miningTiming.remainingMs)
-                      : "IDLE"}
+                        ? "Ready to Claim"
+                        : `Active · ${fmtCountdown(miningTiming.remainingMs)}`
+                      : "Idle"}
                   </span>
                 </div>
 
-                <div className="nm-mono" style={{ fontSize: 22, fontWeight: 700, color: "var(--text)", marginBottom: 4 }}>
-                  {(Number(user?.hashes ?? 0) + (miningTiming.active ? miningTiming.liveHashes : 0)).toFixed(8)}{" "}
-                  <span className="nm-green" style={{ fontSize: 13 }}>H</span>
+                <div className="nm-balance-strip">
+                  <div className="nm-balance-tile">
+                    <div className="nm-stat-label">Available Wallet</div>
+                    <div className="nm-mono" style={{ fontSize: 14, fontWeight: 700, marginTop: 2 }}>
+                      {Number(user?.hashes ?? 0).toFixed(6)} <span className="nm-green">H</span>
+                    </div>
+                  </div>
+                  <div className={`nm-balance-tile ${miningTiming.claimable ? "ready" : ""}`}>
+                    <div className="nm-stat-label">
+                      {miningTiming.claimable ? "Claimable Now" : "Active Session"}
+                    </div>
+                    <div className={`nm-mono ${miningTiming.claimable ? "nm-gold" : "nm-green"}`} style={{ fontSize: 14, fontWeight: 700, marginTop: 2 }}>
+                      {miningTiming.active ? `+${miningTiming.liveHashes.toFixed(6)} H` : "0.000000 H"}
+                    </div>
+                  </div>
                 </div>
-                <div className="nm-muted" style={{ fontSize: 12, marginBottom: 10 }}>
-                  Wallet: <span className="nm-mono">{Number(user?.hashes ?? 0).toFixed(8)} H</span>
-                  {miningTiming.active && (
-                    <>
-                      {" · "}Session:{" "}
-                      <span className="nm-mono nm-green">+{miningTiming.liveHashes.toFixed(8)} H</span>
-                    </>
-                  )}
-                </div>
+
+                {miningTiming.active && (
+                  <div className="nm-row nm-muted" style={{ fontSize: 11.5, marginBottom: 6 }}>
+                    <span>Est. completion: {fmtShortDate(miningTiming.etaIso)}</span>
+                    <span className="nm-mono">
+                      {Math.round(miningTiming.progress * 100)}% of {miningTiming.sessionTargetHashes.toFixed(5)} H
+                    </span>
+                  </div>
+                )}
 
                 <div className="nm-progress" style={{ marginBottom: 12 }}>
                   <div
@@ -873,7 +1201,7 @@ export default function App() {
                       disabled={busyAction === "mine" || !cfg.miningEnabled || cfg.maintenanceMode}
                       onClick={handleStartMining}
                     >
-                      {busyAction === "mine" ? "Starting..." : "Start Mining Session"}
+                      {busyAction === "mine" ? "Starting..." : `Start ${sessionHours}h Mining Session`}
                     </button>
                   ) : miningTiming.claimable ? (
                     <button
@@ -882,7 +1210,9 @@ export default function App() {
                       disabled={busyAction === "mine" || cfg.maintenanceMode}
                       onClick={handleClaimMining}
                     >
-                      {busyAction === "mine" ? "Claiming..." : `Claim +${hashesPerSession.toFixed(6)} H & +${cfg.miningNovaPerClaim ?? 1300} NXP`}
+                      {busyAction === "mine"
+                        ? "Claiming..."
+                        : `Claim +${miningTiming.sessionTargetHashes.toFixed(6)} H & +${cfg.miningNovaPerClaim ?? 1300} NXP`}
                     </button>
                   ) : (
                     <button type="button" className="nm-btn nm-btn-full" disabled>
@@ -895,11 +1225,11 @@ export default function App() {
                     className="nm-btn nm-btn-swap nm-btn-full"
                     onClick={() => setShowSwap(true)}
                   >
-                    <Icon name="swap" size={16} /> Swap Hashes → TON
+                    <Icon name="swap" size={16} /> Swap Wallet Hashes → TON
                   </button>
                 </div>
 
-                <div className="nm-row" style={{ marginTop: 10, fontSize: 12 }}>
+                <div className="nm-row" style={{ marginTop: 10, fontSize: 11.5 }}>
                   <button
                     type="button"
                     style={{ border: "none", background: "none", color: "var(--gold)", padding: 0, fontWeight: 600 }}
@@ -909,6 +1239,7 @@ export default function App() {
                   </button>
                   <span className="nm-dim">
                     Base {fmtNum(powerInfo.basePower)} · Shop {fmtNum(powerInfo.purchasedPower)}
+                    {powerInfo.bonusPower > 0 ? ` · Bonus ${fmtNum(powerInfo.bonusPower)}` : ""}
                   </span>
                 </div>
               </div>
@@ -1063,11 +1394,11 @@ export default function App() {
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {leaderboard.map((row) => {
-                    const isMe =
-                      (user?.username && row.username === user.username) ||
-                      (user?.first_name && row.username === user.first_name);
+                    const isMe = row.id && user?.id
+                      ? row.id === user.id
+                      : Boolean(user?.username && row.username === user.username);
                     return (
-                      <div key={`${row.rank}-${row.username}`} className={`nm-list-item ${isMe ? "me" : ""}`}>
+                      <div key={row.id || `${row.rank}-${row.username}`} className={`nm-list-item ${isMe ? "me" : ""}`}>
                         <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                           <span
                             className="nm-mono"
@@ -1329,34 +1660,61 @@ export default function App() {
                       <div className="nm-muted">No active tasks available right now.</div>
                     </div>
                   ) : (
-                    tasks.map((t) => (
-                      <div key={t.id} className="nm-card" style={{ padding: 12 }}>
-                        <div className="nm-row">
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14.5 }}>{t.label}</div>
-                            {t.description && (
-                              <div className="nm-muted" style={{ fontSize: 12 }}>{t.description}</div>
-                            )}
-                            <div className="nm-mono nm-gold" style={{ fontSize: 12, marginTop: 3 }}>
-                              +{fmtNum(t.reward)} NXP
+                    tasks.map((t) => {
+                      const isDone = Boolean(t.done ?? t.completed);
+                      const status = t.status || (isDone ? "completed" : "ready");
+                      const blocked = status === "pending_verification" || status === "unavailable";
+                      return (
+                        <div key={t.id} className="nm-card" style={{ padding: 12 }}>
+                          <div className="nm-row" style={{ alignItems: "flex-start" }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                                <span style={{ fontWeight: 700, fontSize: 14.5 }}>{t.label}</span>
+                                <span className={`nm-status-pill ${statusPillClass(status)}`}>
+                                  {taskStatusLabel(t)}
+                                </span>
+                              </div>
+                              {t.description && (
+                                <div className="nm-muted" style={{ fontSize: 12 }}>{t.description}</div>
+                              )}
+                              {t.statusReason && !isDone && (
+                                <div className="nm-dim" style={{ fontSize: 11, marginTop: 2 }}>{t.statusReason}</div>
+                              )}
+                              <div className="nm-mono nm-gold" style={{ fontSize: 12, marginTop: 4 }}>
+                                +{fmtNum(t.reward)} NXP
+                              </div>
                             </div>
-                          </div>
-                          {(() => {
-                            const isDone = Boolean(t.done ?? t.completed);
-                            return (
+                            <div style={{ display: "flex", flexDirection: "column", gap: 5, flexShrink: 0 }}>
+                              {!isDone && t.requiresVerification && t.url && (
+                                <button
+                                  type="button"
+                                  className="nm-btn nm-btn-sm nm-btn-outline-gold"
+                                  onClick={() => handleTaskClick(t, true)}
+                                >
+                                  <Icon name="external" size={12} /> Open
+                                </button>
+                              )}
                               <button
                                 type="button"
-                                className={`nm-btn nm-btn-sm ${isDone ? "" : "nm-btn-green"}`}
-                                disabled={isDone || busyAction === `task:${t.id}`}
-                                onClick={() => handleTaskClick(t)}
+                                className={`nm-btn nm-btn-sm ${isDone || blocked ? "" : "nm-btn-green"}`}
+                                disabled={isDone || blocked || busyAction === `task:${t.id}`}
+                                onClick={() => handleTaskClick(t, false)}
                               >
-                                {isDone ? "Done ✓" : busyAction === `task:${t.id}` ? "..." : t.action || "Claim"}
+                                {isDone
+                                  ? "Done ✓"
+                                  : busyAction === `task:${t.id}`
+                                  ? "..."
+                                  : blocked
+                                  ? "Pending"
+                                  : t.requiresVerification
+                                  ? "Verify"
+                                  : t.action || "Claim"}
                               </button>
-                            );
-                          })()}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               )}
@@ -1414,18 +1772,19 @@ export default function App() {
                       </div>
                       <button
                         type="button"
-                        className={`nm-btn nm-btn-sm ${user?.notifications_muted ? "" : "nm-btn-outline-gold"}`}
-                        onClick={handleToggleMute}
+                        className="nm-btn nm-btn-sm nm-btn-outline-gold"
+                        onClick={() => setShowSettings(true)}
                       >
-                        <Icon name="bell" size={13} /> {user?.notifications_muted ? "Muted" : "Alerts On"}
+                        <Icon name="settings" size={13} /> Settings
                       </button>
                     </div>
                   </div>
 
-                  <div className="nm-subtabs">
+                  <div className="nm-subtabs five">
                     {[
                       { id: "ledger", label: "Ledger" },
                       { id: "mining", label: "Mining" },
+                      { id: "games", label: "Games" },
                       { id: "withdrawals", label: "Payouts" },
                       { id: "purchases", label: "Orders" },
                     ].map((h) => (
@@ -1469,10 +1828,39 @@ export default function App() {
                               <div style={{ fontWeight: 600, fontSize: 13 }}>
                                 {s.claimed_at ? "Claimed Session" : "Active Session"}
                               </div>
-                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>{fmtShortDate(s.started_at)}</div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>
+                                {fmtShortDate(s.started_at)}
+                                {s.power_snapshot ? ` · ${fmtNum(s.power_snapshot)} PWR` : ""}
+                              </div>
                             </div>
-                            <div className="nm-mono nm-green" style={{ fontSize: 12.5, fontWeight: 700 }}>
-                              {s.claimed_at ? `+${Number(s.hashes_earned ?? 0).toFixed(6)} H` : "Running"}
+                            <div className="nm-mono nm-green" style={{ fontSize: 12.5, fontWeight: 700, textAlign: "right" }}>
+                              {s.claimed_at ? (
+                                <>
+                                  +{Number(s.hashes_earned ?? 0).toFixed(6)} H
+                                  {s.nova_earned ? <div className="nm-gold" style={{ fontSize: 10 }}>+{fmtNum(s.nova_earned)} NXP</div> : null}
+                                </>
+                              ) : (
+                                "Running"
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      ))}
+
+                    {histSub === "games" &&
+                      (historyData.games.length === 0 ? (
+                        <div className="nm-card nm-muted" style={{ textAlign: "center" }}>No game rounds played yet.</div>
+                      ) : (
+                        historyData.games.map((g) => (
+                          <div key={`${g.game}-${g.id}`} className="nm-list-item">
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: 13 }}>
+                                {g.game === "dice" ? `🎲 Daily Dice (${g.result})` : `🎰 Slots (${g.result})`}
+                              </div>
+                              <div className="nm-dim nm-mono" style={{ fontSize: 10.5 }}>{fmtShortDate(g.playedAt)}</div>
+                            </div>
+                            <div className={`nm-mono ${Number(g.reward ?? 0) > 0 ? "nm-gold" : "nm-dim"}`} style={{ fontSize: 12.5, fontWeight: 700 }}>
+                              {Number(g.reward ?? 0) > 0 ? `+${fmtNum(g.reward)} NXP` : "0 NXP"}
                             </div>
                           </div>
                         ))
@@ -1492,7 +1880,7 @@ export default function App() {
                                 {String(w.wallet_address).slice(0, 12)}... · {fmtShortDate(w.requested_at)}
                               </div>
                             </div>
-                            <span className="nm-pill">{w.status}</span>
+                            <span className={`nm-status-pill ${statusPillClass(w.status)}`}>{w.status}</span>
                           </div>
                         ))
                       ))}
@@ -1509,7 +1897,7 @@ export default function App() {
                                 {p.ton_paid} TON · {fmtShortDate(p.created_at)}
                               </div>
                             </div>
-                            <span className="nm-pill">{p.status}</span>
+                            <span className={`nm-status-pill ${statusPillClass(p.status)}`}>{p.status}</span>
                           </div>
                         ))
                       ))}
@@ -1584,6 +1972,35 @@ export default function App() {
             onGoSwap={() => setShowSwap(true)}
             onInvite={() => setTab("team")}
             onClose={() => setShowWithdraw(false)}
+          />
+        )}
+
+        {showNotifications && (
+          <NotificationsSheet
+            items={notifications}
+            unreadCount={unreadCount}
+            loading={notifsLoading}
+            onMarkRead={handleMarkNotificationRead}
+            onMarkAllRead={handleMarkAllNotificationsRead}
+            onOpenSettings={() => {
+              setShowNotifications(false);
+              setShowSettings(true);
+            }}
+            onClose={() => setShowNotifications(false)}
+          />
+        )}
+
+        {showSettings && (
+          <SettingsSheet
+            user={user}
+            soundEnabled={soundEnabled}
+            hapticsEnabled={hapticsEnabled}
+            savingPref={savingPref}
+            onToggleSound={handleToggleSound}
+            onTestSound={() => playSound("reward", { force: true })}
+            onToggleHaptics={handleToggleHaptics}
+            onUpdatePrefs={handleUpdatePreferences}
+            onClose={() => setShowSettings(false)}
           />
         )}
       </div>

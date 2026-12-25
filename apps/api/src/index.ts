@@ -20,9 +20,10 @@ import { leaderboardRouter } from "./routes/leaderboard.js";
 import { adminRouter } from "./routes/admin.js";
 import { tasksRouter } from "./routes/tasks.js";
 import { adsRouter } from "./routes/ads.js";
+import { notificationsRouter } from "./routes/notifications.js";
 import { errorHandler } from "./middleware/error.js";
 import { rateLimit } from "./middleware/rateLimit.js";
-import { attachTelegramWebhook, startBot, getBot } from "./bot/index.js";
+import { attachTelegramWebhook, startBot, getBot, getBotDiagnostics } from "./bot/index.js";
 import { isUsingMockDb, verifyDatabaseAccess, type DbAccessCheck } from "./lib/supabase.js";
 import { getPlatformConfig } from "./services/configService.js";
 import { updateReferralStatus } from "./cron/updateReferralStatus.js";
@@ -90,6 +91,7 @@ app.get("/health", (_req, res) =>
     ...(lastDbAccessCheck.failedTable ? { dbFailedTable: lastDbAccessCheck.failedTable } : {}),
     bot: getBot() ? "active" : "unconfigured",
     webhookConfigured: Boolean(config.isProd && config.bot.token && /^https:\/\//i.test(config.bot.publicUrl)),
+    webhook: getBotDiagnostics(),
     tonVerify: config.ton.walletAddress ? "configured" : "unconfigured",
     ts: Date.now(),
   })
@@ -126,6 +128,7 @@ app.use("/shop", generalLimit, shopRouter);
 app.use("/referrals", generalLimit, referralsRouter);
 app.use("/tasks", economyLimit, tasksRouter);
 app.use("/ads", generalLimit, adsRouter);
+app.use("/notifications", generalLimit, notificationsRouter);
 
 // Separate Owner Admin Dashboard API
 app.use("/api/admin", generalLimit, adminRouter);
