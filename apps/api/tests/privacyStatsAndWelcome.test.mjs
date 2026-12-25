@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 4094;
+const PORT = 4098;
 const BASE = `http://127.0.0.1:${PORT}`;
 
 function makeDevInitData({ id, username, first_name = "Test", last_name = "Miner" }) {
@@ -194,21 +194,21 @@ describe("NEXMINE Privacy, Private Stats, Navigation & Welcome GIF", () => {
     assert.ok(fs.existsSync(gifPath), "nexmine-welcome.gif must exist in apps/web/public/images");
     const buf = fs.readFileSync(gifPath);
     assert.ok(buf.length > 50_000, "Animated GIF must be substantial and non-empty");
-    assert.ok(buf.length < 10_000_000, "Animated GIF should stay optimized (<10MB) for Telegram");
+    assert.ok(buf.length < 3_145_728, "Animated GIF should stay optimized (<3MB) for Telegram");
     const sig = buf.subarray(0, 6).toString("ascii");
     assert.ok(sig === "GIF89a" || sig === "GIF87a", `Expected real GIF magic header, got ${sig}`);
 
     // Logical screen descriptor width/height (little-endian uint16 at bytes 6..9)
     const width = buf.readUInt16LE(6);
     const height = buf.readUInt16LE(8);
-    assert.equal(width, 640);
-    assert.equal(height, 360);
+    assert.equal(width, 960);
+    assert.equal(height, 540);
     // Verify multiple graphic control extensions (0x21 0xF9) => animated multi-frame GIF
     let frameHeaders = 0;
     for (let i = 0; i < buf.length - 2; i++) {
       if (buf[i] === 0x21 && buf[i + 1] === 0xf9 && buf[i + 2] === 0x04) frameHeaders++;
     }
-    assert.ok(frameHeaders >= 10, `Expected multi-frame animated GIF, found ${frameHeaders} frame control blocks`);
+    assert.ok(frameHeaders >= 60, `Expected smooth multi-frame animated GIF, found ${frameHeaders} frame control blocks`);
   });
 
   it("delivers welcome GIF with exact caption, inline buttons, referral escaping, and photo/text fallback", async () => {
