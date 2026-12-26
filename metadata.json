@@ -1,0 +1,6 @@
+{
+  "name": "NEXMINE",
+  "description": "NEXMINE — Mine. Earn. Grow. Daily mining sessions, referrals, streak rewards, mini-games, private analytics, and TON payouts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
